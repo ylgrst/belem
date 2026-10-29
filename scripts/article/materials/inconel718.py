@@ -29,6 +29,38 @@ as much in the dataset: "Material property data such as elastic mechanical
 properties are not provided." So the hardening is taken from here and the
 modulus from the Renishaw sheet, see YOUNG_MODULUS_NOTE below.
 
+WHAT ELSE THAT COMPLIANCE TOUCHES, since it is reasonable to suspect it taints
+everything the extensometer saw. It does not, and the reason is that it enters
+as a strain proportional to load, eps_measured = eps_true + C * sigma:
+
+  * UTS is force over measured area, so no extensometer reading enters it. It
+    is unaffected, exactly.
+  * The 0.2 percent offset yield is unaffected, exactly, and not by luck. The
+    construction draws the offset line at the measured slope, and
+    sigma = E_apparent * (eps_measured - 0.002) rearranges to
+    eps_true = sigma / E_true + 0.002, which is the offset condition on the
+    true curve. The compliance cancels between the line and the data.
+  * Plastic strain is unaffected for the same reason, which is what makes the
+    hardening fit sound: p = eps_measured - sigma / E_apparent exactly, with no
+    knowledge of the true modulus needed. This is why _prepare uses each
+    specimen's own apparent slope rather than a handbook value.
+  * Strain at UTS is the one quantity that is affected, and only slightly. The
+    compliance adds a fixed 0.0025 of strain at that load, so the measured
+    0.247 is about 1 percent high against a corrected 0.244. Nothing in the
+    EPICP law uses it; it serves only as a check, and NIST's published value
+    carries the same bias because it comes from the same reduction.
+
+That the error is load proportional rather than a mis-stated gauge length was
+tested, not assumed, because the two are indistinguishable from the elastic
+slope alone and a gauge length error would inflate every plastic strain by 1.47
+and wreck the fit. Under Considere, necking begins where the true stress equals
+its own slope against plastic strain. The compliance reading predicts necking at
+a plastic strain of 0.239 against 0.212 observed, 13 percent out, which is about
+what extrapolating Ludwik from a fit ending at 0.10 deserves. The gauge length
+reading predicts 0.255 against 0.149 observed, 71 percent out, which would have
+the specimens necking while still comfortably stable. The gauge length
+explanation is therefore rejected.
+
 The dataset is not redistributed here, only the fit it produces:
 
     python inconel718.py --download

@@ -195,6 +195,29 @@ proportional to load appears in the measurement and the subtraction alike and
 cancels, leaving the plastic strain right. Using a handbook modulus for the
 subtraction would have left the error in.
 
+It is fair to ask whether the same compliance taints the other reported
+quantities. Removing it explicitly and recomputing gives:
+
+| quantity | as measured | compliance removed | shift |
+| --- | --- | --- | --- |
+| 0.2 percent offset yield | 689.8 MPa | 689.8 MPa | 0.00% |
+| UTS | 951.6 MPa | 951.6 MPa | 0.00% |
+| strain at UTS | 0.247 | 0.244 | -1.00% |
+
+UTS is force over measured area and never sees the extensometer. The offset
+yield is exact rather than lucky: the offset line is drawn at the measured
+slope, and that construction rearranges to the offset condition on the true
+curve, so the compliance cancels. Only strain at UTS carries it, as a fixed
+0.0025 of strain at that load, and nothing in the EPICP law uses that quantity.
+
+That the error is load proportional rather than a mis-stated gauge length was
+tested rather than assumed, since the two look identical in the elastic slope
+but a gauge length error would inflate every plastic strain by 1.47 and ruin the
+fit. Under the Considere criterion the load proportional reading predicts
+necking at a plastic strain of 0.239 against 0.212 observed, while the gauge
+length reading predicts 0.255 against 0.149 observed and would have the
+specimens necking while still clearly stable. The latter is rejected.
+
 ### Checks the modules run on themselves
 
 `inconel718.py` re-derives the modulus, 0.2 percent proof stress, UTS and strain
