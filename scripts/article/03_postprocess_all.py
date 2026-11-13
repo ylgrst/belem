@@ -5,15 +5,15 @@ Adapted from
 scripts/non_linear_homogenization/postprocess_nonlinear_homogenization.py,
 extended to sweep the whole campaign and to shard across machines.
 
-For each geometry and density this reads the nine fdz result files, reduces them
-to the stress, strain, von Mises and plastic strain arrays, writes the response
-and hardening plots, then identifies the yield surface parameters that step 4
-consumes.
+For each geometry and density this reads the stress, strain, von Mises and
+plastic strain arrays step 2 reduced each of the nine runs to, writes the
+response and hardening plots, then identifies the yield surface parameters that
+step 4 consumes.
 
     python 03_postprocess_all.py --root /data/article --shard 0 --shards 4 --workers 8
 
-This step is cheap next to the FEA but reads every result file, so it is worth
-running it where the results live rather than over a network share.
+This step is cheap: the reduction of the field archives, which is what took the
+time, now happens in step 2 as each run ends.
 """
 from __future__ import annotations
 
@@ -46,27 +46,26 @@ def postprocess_one(job: cfg.Job, root: Path, force: bool, criterion: str) -> di
         plot_all_vm_stress_vm_strain_from_all_results,
         plot_criteria_shear_yield_surface,
         plot_criteria_yield_surface,
-        postprocess_all_homogenization_computations,
     )
 
     directory = job.directory(root)
     if not force and cfg.is_done(directory, "postprocess"):
         return {"job": job.label, "status": "skipped"}
 
-    missing = [name for name in cfg.LOAD_CASES
-               if not (directory / name / f"{name}.fdz").is_file()]
+    missing = [name for name in cfg.LOAD_CASES if not cfg.is_reduced(directory / name)]
     if missing:
         raise FileNotFoundError(
-            f"missing FEA results for {', '.join(missing)}; run step 2 first"
+            f"missing reduced FEA results for {', '.join(missing)}; run step 2 first"
         )
 
     started = time.time()
-    # postprocess_all_homogenization_computations builds its paths as
-    # basedir + typesim + "/", so basedir must carry the trailing separator
     basedir = str(directory) + "/"
 
     with cfg.run_in_directory(directory):
-        results = postprocess_all_homogenization_computations(basedir)
+        # step 2 reduced every run to these arrays as it finished, see there
+        results = {name: {array: np.loadtxt(directory / name / f"{array}.txt")
+                          for array in cfg.REDUCED_ARRAYS}
+                   for name in cfg.LOAD_CASES}
 
         plot_all_stress_strain_from_all_results(results, basedir + "all_stress_strain.png")
         plot_all_vm_stress_vm_strain_from_all_results(
@@ -143,7 +142,7 @@ def main() -> None:
     print(f"\npostprocessed {len(jobs) - len(failures)} of {len(jobs)}, "
           f"{len(failures)} failed")
     if failures:
-        report = args.root / f"postprocess_failures_shard{args.shard}.log"
+        report = args.root / f"postprocess_failures_shard{cfg.shard_tag(args)}.log"
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text("\n\n".join(f"{f['job']}\n{f['error']}" for f in failures))
         print(f"failure details written to {report}")

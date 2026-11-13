@@ -1,0 +1,38 @@
+# Environment the article campaign was run with. Every machine taking part in
+# the campaign must be built from this file, so that all cells are meshed and
+# computed by the same versions:
+#
+#     conda env create -f environment.yml
+#     conda activate belem-article
+#     pip install --no-deps -e ../..
+#
+# mmg comes from conda because the pip package of the same name is an unrelated
+# project; microgen calls the mmg3d_O3 binary this one installs.
+name: belem-article
+channels:
+  - conda-forge
+  - set3mah
+dependencies:
+  - python=3.12
+  - mmg=5.8.0
+  - pip
+  - pip:
+      - microgen==1.3.2
+      - fedoo==1.0.1
+      - simcoon==2.0.1
+      - cadquery==2.5.2
+      - cadquery-ocp==7.7.2
+      - gmsh==4.15.2
+      - pyvista==0.44.2
+      - vtk==9.3.1
+      - numpy==2.4.6
+      - scipy==1.15.3
+      - pypardiso==0.4.7
+      - mkl==2026.2.1
+      - meshio==5.3.5
+      - h5py==3.16.0
+      - pandas==3.1.1
+      - scikit-learn==1.9.1
+      - matplotlib==3.11.2
+      - tqdm==4.70.1
+      - pylatex==1.4.2

@@ -29,10 +29,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import os
+import signal
+import traceback
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
+from multiprocessing.connection import Connection
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Iterator, List, NamedTuple, Sequence, Tuple
+from typing import (TYPE_CHECKING, Callable, Dict, Iterator, List, NamedTuple, Optional,
+                    Sequence, Tuple, TypeVar)
 
 if TYPE_CHECKING:
     import materials
@@ -97,6 +103,41 @@ TPMS_REMESH_HMAX_RATIO = 0.05 / 4.0
 
 # Grid resolution microgen uses to sample the implicit TPMS function.
 TPMS_RESOLUTION = 50
+
+# Samplings the grid route goes through, in order, until mmg accepts the cell.
+# Nearly every cell is meshed at the first one; the resolution a cell ended up
+# with is recorded in its mesh_info.json.
+TPMS_RESOLUTIONS: Tuple[int, ...] = (TPMS_RESOLUTION, 60, 70)
+
+# How a TPMS cell becomes a mesh.
+#
+#   grid   cut the part out of the sampled implicit field as tetrahedra, then
+#          remesh with mmg keeping the periodicity
+#   cad    belem-private's recipe: turn the sampled surfaces into a CAD solid,
+#          export to STEP, mesh with gmsh, then the same mmg remeshing
+#
+# Both start from the same sampled surfaces, so they describe the same geometry,
+# and they agree on the effective moduli far inside the mesh convergence
+# tolerance. Measured at 30 percent and mesh scale 2, effective Young modulus in
+# MPa by the cad route then the grid route:
+#
+#   gyroid sheet               22 044   22 057   0.06 percent apart
+#   neovius sheet              29 700   29 704   0.01 percent apart
+#   schwarz_p upper skeletal   22 426   22 435   0.04 percent apart
+#
+# The cad route builds one CAD face per sampled triangle, which is where it
+# breaks down: schwarz_d gives a STEP file above 100 MB that gmsh does not get
+# through, the upper skeletal parts of schoen_frd and schoen_iwp fail to sew
+# into a shell at any resolution, and a cell that does work takes five to ten
+# times longer. A third of the TPMS cells of the campaign were lost that way,
+# five geometries entirely. The grid route has none of these steps, so it is
+# the default; strut lattices are true CAD and always go through gmsh.
+TPMS_ROUTE = "grid"
+
+# Mesh scale of the campaign: multiplies the element sizes above, so smaller is
+# finer and 1.0 is belem-private's resolution. Set from the convergence check,
+# see 05_convergence_check.py.
+MESH_SCALE = 1.0
 
 # --------------------------------------------------------------------------
 # bulk material
@@ -164,6 +205,32 @@ LOAD_CASES: Dict[str, Tuple[Tuple, ...]] = {
     "biaxial_tension_cycle": (_BIAXIAL_TENSION, _BIAXIAL_TENSION_ZERO, _BIAXIAL_TENSION),
     "shear_cycle": (_SHEAR, _SHEAR_ZERO, _SHEAR),
 }
+
+# What the postprocessing reads out of each load case: the stress component
+# reported as the response, and the constraint driver node and variable that
+# carry the matching mean strain. Same table as
+# belem.fem.postprocess.postprocess_all_homogenization_computations.
+LOAD_CASE_RESPONSE: Dict[str, Tuple[str, int, str]] = {
+    "tension": ("XX", 0, "DispX"),
+    "biaxial_tension": ("XX", 0, "DispX"),
+    "compression": ("XX", 0, "DispX"),
+    "biaxial_compression": ("XX", 0, "DispX"),
+    "tencomp": ("XX", 0, "DispX"),
+    "shear": ("XY", 1, "DispX"),
+    "tension_cycle": ("XX", 0, "DispX"),
+    "biaxial_tension_cycle": ("XX", 0, "DispX"),
+    "shear_cycle": ("XY", 1, "DispX"),
+}
+
+# Arrays the reduction of one load case writes, one text file each, and the
+# three scalars read off its last frame.
+REDUCED_ARRAYS: Tuple[str, ...] = (
+    "time", "stress_component", "stress_tensor", "strain", "vm_stress", "vm_strain",
+    "vm_plastic_strain", "principal_stresses",
+)
+LAST_FRAME_SCALARS: Tuple[str, ...] = (
+    "sigma_vm_max_local", "max_local_plastic_strain", "ratio_local_vs_global_max_ep",
+)
 
 # Load cases the homogenised law identification consumes, in the order the
 # identification expects its path_id files to be written.
@@ -244,22 +311,23 @@ def iter_jobs() -> Iterator[Job]:
 
 
 def select_jobs(
-    shard: int = 0,
+    shard: Sequence[int] = (0,),
     shards: int = 1,
     only: Sequence[str] = (),
     densities: Sequence[int] = (),
 ) -> List[Job]:
     """Return this worker's slice of the campaign
 
-    :param shard: index of this worker, from 0 to shards - 1
+    :param shard: the parts this worker takes, each from 0 to shards - 1. Several
+        parts let a faster machine take a larger share of the campaign.
     :param shards: total number of workers splitting the campaign
     :param only: keep jobs whose geometry slug contains any of these substrings
     :param densities: keep only these densities, in percent
     """
     if shards < 1:
         raise ValueError("shards must be at least 1")
-    if not 0 <= shard < shards:
-        raise ValueError(f"shard must be in [0, {shards}), got {shard}")
+    if not shard or any(not 0 <= index < shards for index in shard):
+        raise ValueError(f"shard indices must be in [0, {shards}), got {list(shard)}")
 
     jobs = list(iter_jobs())
     if only:
@@ -269,7 +337,8 @@ def select_jobs(
 
     # round robin rather than contiguous blocks: cost grows with density, so
     # striding keeps the cheap and expensive jobs evenly spread over the workers
-    return jobs[shard::shards]
+    mine = set(shard)
+    return [job for position, job in enumerate(jobs) if position % shards in mine]
 
 
 # --------------------------------------------------------------------------
@@ -281,12 +350,19 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
     """Add the campaign arguments every step understands"""
     parser.add_argument("--root", type=Path, required=True,
                         help="campaign root directory, shared by all four steps")
-    parser.add_argument("--shard", type=int, default=0,
-                        help="index of this worker, from 0 to --shards minus 1")
+    parser.add_argument("--shard", type=int, nargs="+", default=[0], metavar="INDEX",
+                        help="parts of the campaign this worker takes, each from 0 to "
+                             "--shards minus 1; give several to take a larger share")
     parser.add_argument("--shards", type=int, default=1,
                         help="how many workers split the campaign")
     parser.add_argument("--workers", type=int, default=1,
                         help="processes to run in parallel inside this worker")
+    parser.add_argument("--threads", type=int, default=1,
+                        help="solver threads each process may use; keep --workers times "
+                             "--threads at or below the number of physical cores")
+    parser.add_argument("--timeout", type=float, default=0.0, metavar="SECONDS",
+                        help="kill a job still running after this long and record it as "
+                             "failed; 0 disables the limit")
     parser.add_argument("--only", action="append", default=[], metavar="PATTERN",
                         help="restrict to geometries whose slug contains PATTERN, repeatable")
     parser.add_argument("--densities", type=int, nargs="+", default=[], metavar="PERCENT",
@@ -297,16 +373,33 @@ def add_common_arguments(parser: argparse.ArgumentParser) -> None:
                         help="list the work this invocation would do, then stop")
 
 
+def shard_label(args: argparse.Namespace) -> str:
+    """Readable name of the share of the campaign an invocation takes"""
+    parts = ", ".join(str(index) for index in args.shard)
+    return f"shard {parts} of {args.shards}"
+
+
+def shard_tag(args: argparse.Namespace) -> str:
+    """The same, for file names"""
+    return "-".join(str(index) for index in args.shard)
+
+
 def report_selection(jobs: Sequence[Job], args: argparse.Namespace, step: str) -> None:
     """Print what this invocation is about to do"""
     total = len(list(iter_jobs()))
     print(f"{step}: {len(jobs)} of {total} campaign jobs "
-          f"(shard {args.shard + 1} of {args.shards}, {args.workers} worker process(es))",
+          f"({shard_label(args)}, {args.workers} worker process(es))",
           flush=True)
     if args.dry_run:
         for job in jobs:
             print(f"    {job.geometry.slug:<34s} density {job.density_percent:>2d}%  "
                   f"-> {job.directory(args.root)}")
+
+
+def is_reduced(case_directory: Path) -> bool:
+    """Whether a load case directory holds every reduced array"""
+    return all((Path(case_directory) / f"{name}.txt").is_file()
+               for name in REDUCED_ARRAYS + LAST_FRAME_SCALARS)
 
 
 def write_status(directory: Path, step: str, payload: Dict[str, object]) -> None:
@@ -341,6 +434,113 @@ def run_in_directory(directory: Path) -> Iterator[Path]:
         yield target
     finally:
         os.chdir(previous)
+
+
+# --------------------------------------------------------------------------
+# process pool shared by the steps
+# --------------------------------------------------------------------------
+
+Payload = TypeVar("Payload")
+
+# Variables the numerical libraries read to size their thread pools.
+_THREAD_VARIABLES = ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                     "NUMEXPR_NUM_THREADS")
+
+
+def limit_threads(threads: int) -> None:
+    """Cap the solver threads of every process started from here on
+
+    Set in the environment rather than through a library call because the jobs
+    run in spawned processes, which read these variables when they import numpy
+    and the solver. Without the cap each process sizes its pool to the whole
+    machine, and a pool of processes oversubscribes the cores many times over.
+    """
+    for variable in _THREAD_VARIABLES:
+        os.environ[variable] = str(max(1, threads))
+
+
+def _isolated(worker: Callable[[Payload], dict], payload: Payload,
+              connection: "Connection[dict, dict]") -> None:
+    """Body of one job process: run the worker and send its result back"""
+    # own session, so that a timeout can kill the job together with the mmg and
+    # gmsh subprocesses it started
+    os.setsid()
+    try:
+        result = worker(payload)
+    except BaseException:
+        result = {"status": "failed", "error": traceback.format_exc()}
+    connection.send(result)
+    connection.close()
+
+
+def _supervise(worker: Callable[[Payload], dict], payload: Payload,
+               timeout: float) -> dict:
+    """Run one job in a process of its own and wait for it, at most timeout seconds"""
+    # spawn rather than fork: gmsh holds global state that does not survive being
+    # forked, and a fresh process per job also returns its memory when it ends
+    context = multiprocessing.get_context("spawn")
+    receiver, sender = context.Pipe(duplex=False)
+    process = context.Process(target=_isolated, args=(worker, payload, sender))
+    process.start()
+    sender.close()
+
+    result: Optional[dict] = None
+    if receiver.poll(timeout if timeout > 0 else None):
+        try:
+            result = receiver.recv()
+        except EOFError:
+            # the pipe closed with nothing in it: the process died without
+            # raising, which is what a segfault or the OOM killer looks like
+            process.join()
+            result = {"status": "failed",
+                      "error": f"process died without a result, exit code {process.exitcode}"}
+    else:
+        result = {"status": "failed", "error": f"killed after {timeout:g} s timeout"}
+
+    if process.is_alive() and process.pid is not None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            # killed before it could open its own session
+            process.kill()
+    process.join()
+    receiver.close()
+
+    return result
+
+
+def run_pool(worker: Callable[[Payload], dict], payloads: Sequence[Payload],
+             workers: int, timeout: float = 0.0) -> Iterator[Tuple[Payload, dict]]:
+    """Run every payload through worker, yielding (payload, result) as they finish
+
+    Each job runs in its own process even with a single worker, so a job that
+    hangs or crashes the interpreter costs that job only: it is reported as
+    failed and the pool moves on. A plain process pool cannot do that, a hung
+    task holds its slot for ever and a dead one breaks the whole pool.
+
+    :param worker: function of one payload returning a dict with a "status" key
+    :param payloads: the jobs, started in this order
+    :param workers: how many jobs run at once
+    :param timeout: seconds after which a job is killed, 0 for no limit
+    """
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as threads:
+        futures = {threads.submit(_supervise, worker, payload, timeout): payload
+                   for payload in payloads}
+        for future in as_completed(futures):
+            yield futures[future], future.result()
+
+
+def record_failure(root: Path, step: str, shard: str, label: str, error: str) -> Path:
+    """Append one failure to the step's log straight away
+
+    Written as failures happen rather than at the end of the run, so a run that
+    is interrupted still leaves every traceback it had collected.
+    """
+    report = Path(root) / f"{step}_failures_shard{shard}.log"
+    report.parent.mkdir(parents=True, exist_ok=True)
+    with report.open("a") as handle:
+        handle.write(f"{label}\n{error}\n\n")
+    return report
 
 
 if __name__ == "__main__":

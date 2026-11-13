@@ -1,10 +1,18 @@
 """
 Step 1 of the article campaign: generate one periodic mesh per geometry and density.
 
-Follows the meshing recipe of belem-private's lattice_cadgen and
-tpms_skeletal_cadgen: build the unit cell as CAD, export it to STEP, mesh it
-periodically with gmsh, then remesh with mmg while keeping the periodicity, which
-is what makes the mesh usable with fedoo's periodic boundary conditions.
+Strut lattices follow the meshing recipe of belem-private's lattice_cadgen:
+build the unit cell as CAD, export it to STEP, mesh it periodically with gmsh,
+then remesh with mmg while keeping the periodicity, which is what makes the mesh
+usable with fedoo's periodic boundary conditions.
+
+TPMS cells are meshed straight from the implicit field by default, see
+article_config.TPMS_ROUTE for why and for how to get the CAD recipe back.
+
+A mesh is only marked as done once it has passed two checks: the density it
+reaches is the one asked for, and the cell is a single connected body once its
+opposite faces are identified. A cell failing either is a failed job, not a
+campaign point.
 
 Run one shard per machine or container, for example across four machines:
 
@@ -21,13 +29,17 @@ import argparse
 import importlib
 import importlib.resources
 import json
-import multiprocessing
+import shutil
 import sys
+import tempfile
 import time
 import traceback
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable, List, Tuple
+from typing import TYPE_CHECKING, Callable, Optional, Tuple
+
+if TYPE_CHECKING:
+    import pyvista as pv
+    from microgen import Tpms
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -44,6 +56,96 @@ REFERENCE_LATTICE_CELL_SIZE = 4.0
 # correction exponent below assumes.
 DENSITY_TOLERANCE = 0.002
 MAX_DENSITY_REFINEMENTS = 3
+
+# A coarse mesh facets curved surfaces from the inside and so holds less material
+# than the geometry it approximates: one percent on a strut lattice at 30 percent
+# and mesh scale 2, eleven percent on the slender struts of an octet truss at 5
+# percent. That loss is a discretisation error, which the convergence check
+# measures through the moduli, so it is recorded in mesh_info.json and not
+# refused. This relative tolerance only catches a mesh that lost part of the cell.
+MESH_DENSITY_RELATIVE_TOLERANCE = 0.25
+
+# Two nodes on opposite faces are images of each other when their in-plane
+# coordinates agree to this many decimals, in mm.
+PERIODIC_MATCH_DECIMALS = 6
+
+
+class DensityError(RuntimeError):
+    """The cell built does not have the density that was asked for"""
+
+
+class ConnectivityError(RuntimeError):
+    """The cell is not a single body once its opposite faces are identified"""
+
+
+def _check_density(job: cfg.Job, achieved: float) -> None:
+    """Refuse a cell whose density is not the one of the campaign point
+
+    Applies to every geometry. A TPMS part can come out wrong without any error
+    being raised: a sheet thinner than the sampling grid, or a skeletal part
+    below the density at which it pinches off into separate islands, both give a
+    solid whose volume has little to do with the target.
+    """
+    if not abs(achieved - job.density) <= DENSITY_TOLERANCE:
+        raise DensityError(
+            f"{job.label}: density {achieved:.4f} achieved for {job.density:.4f} asked, "
+            f"off by more than the {DENSITY_TOLERANCE} tolerance"
+        )
+
+
+def periodic_component_count(mesh: "pv.UnstructuredGrid") -> int:
+    """Number of connected bodies in a periodic cell
+
+    Counted with the opposite faces of the bounding box identified, because a
+    unit cell is routinely made of several pieces that only join through the
+    periodicity, a strut cut by a face for instance. More than one body after
+    that identification means loose material, which leaves the stiffness matrix
+    singular.
+    """
+    import numpy as np
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    points = np.asarray(mesh.points)
+    n_points = len(points)
+    rows = []
+    cols = []
+
+    # a star of edges from the first node of each cell connects its nodes
+    for cells in mesh.cells_dict.values():
+        for column in range(1, cells.shape[1]):
+            rows.append(cells[:, 0])
+            cols.append(cells[:, column])
+
+    lower = points.min(axis=0)
+    upper = points.max(axis=0)
+    tolerance = 10.0 ** -PERIODIC_MATCH_DECIMALS
+    for axis in range(3):
+        others = [a for a in range(3) if a != axis]
+        on_lower = np.flatnonzero(np.abs(points[:, axis] - lower[axis]) < tolerance)
+        on_upper = np.flatnonzero(np.abs(points[:, axis] - upper[axis]) < tolerance)
+        images = {tuple(key): node for key, node in
+                  zip(np.round(points[on_upper][:, others], PERIODIC_MATCH_DECIMALS).tolist(),
+                      on_upper.tolist())}
+        keys = np.round(points[on_lower][:, others], PERIODIC_MATCH_DECIMALS).tolist()
+        pairs = [(node, images[tuple(key)]) for node, key in zip(on_lower.tolist(), keys)
+                 if tuple(key) in images]
+        if pairs:
+            pair_array = np.asarray(pairs)
+            rows.append(pair_array[:, 0])
+            cols.append(pair_array[:, 1])
+
+    row = np.concatenate(rows)
+    col = np.concatenate(cols)
+    graph = coo_matrix((np.ones(len(row), dtype=np.int8), (row, col)),
+                       shape=(n_points, n_points))
+    # nodes no cell uses would each count as a body of their own
+    used = np.zeros(n_points, dtype=bool)
+    used[row] = True
+    used[col] = True
+    _, labels = connected_components(graph, directed=False)
+
+    return int(len(np.unique(labels[used])))
 
 
 def _lattice_radius_fit(name: str) -> Callable[[float], float]:
@@ -81,22 +183,42 @@ def _build_lattice(job: cfg.Job) -> Tuple[object, float, dict]:
     return shape, achieved, {"strut_radius": radius}
 
 
+def _tpms(job: cfg.Job, resolution: int = cfg.TPMS_RESOLUTION) -> "Tpms":
+    """The microgen TPMS of a job, with its offset still to be solved"""
+    from microgen import Tpms
+    from microgen.shape import surface_functions
+
+    return Tpms(
+        surface_function=getattr(surface_functions, job.geometry.name),
+        density=job.density,
+        cell_size=cfg.CELL_SIZE,
+        resolution=resolution,
+    )
+
+
+def _build_tpms_grid(job: cfg.Job,
+                     resolution: int) -> Tuple["pv.UnstructuredGrid", float, dict]:
+    """Cut a TPMS part out of the sampled implicit field, as tetrahedra
+
+    microgen solves the surface offset that gives the requested density on this
+    same sampling, so the density of the part is the requested one by
+    construction. The field is periodic and the sampling grid symmetric, so the
+    cut leaves matching nodes on opposite faces.
+    """
+    tpms = _tpms(job, resolution)
+    part = tpms.generate_grid_vtk(type_part=job.geometry.part_type).triangulate()
+    achieved = abs(float(part.volume)) / cfg.CELL_SIZE ** 3
+
+    return part, achieved, {"offset": float(tpms.offset), "resolution": resolution}
+
+
 def _build_tpms(job: cfg.Job) -> Tuple[object, float, dict]:
     """Build a TPMS part at the requested density
 
     microgen solves the surface offset that gives the requested density, so no
     external offset to density dataset is needed and any cell size works.
     """
-    from microgen import Tpms
-    from microgen.shape import surface_functions
-
-    surface_function = getattr(surface_functions, job.geometry.name)
-    tpms = Tpms(
-        surface_function=surface_function,
-        density=job.density,
-        cell_size=cfg.CELL_SIZE,
-        resolution=cfg.TPMS_RESOLUTION,
-    )
+    tpms = _tpms(job)
     shape = tpms.generate(type_part=job.geometry.part_type)
     achieved = shape.Volume() / cfg.CELL_SIZE ** 3
 
@@ -118,40 +240,93 @@ def generate_one(job: cfg.Job, root: Path, force: bool, mesh_scale: float = 1.0)
     import cadquery as cq
     import pyvista as pv
     from microgen import Phase, Rve, mesh_periodic
+    from microgen.mesh import is_periodic
+    from microgen.external import MmgError
     from microgen.remesh import remesh_keeping_periodicity_for_fem
 
     started = time.time()
+    # microgen's remesher leaves its intermediate .mesh files behind in the
+    # temporary directory, tens of megabytes per cell, so give it one that goes
+    # away with the job instead of filling /tmp over a campaign
+    scratch = mesh_dir / "tmp"
+    previous_tempdir = tempfile.tempdir
     with cfg.run_in_directory(mesh_dir):
-        if job.geometry.kind == "lattice":
-            shape, achieved, parameters = _build_lattice(job)
-            mesh_size = cfg.LATTICE_MESH_SIZE_RATIO * cfg.CELL_SIZE * mesh_scale
-            remesh_hmax = cfg.LATTICE_REMESH_HMAX_RATIO * cfg.CELL_SIZE * mesh_scale
-        else:
-            shape, achieved, parameters = _build_tpms(job)
-            mesh_size = cfg.TPMS_MESH_SIZE_RATIO * cfg.CELL_SIZE * mesh_scale
-            remesh_hmax = cfg.TPMS_REMESH_HMAX_RATIO * cfg.CELL_SIZE * mesh_scale
+        scratch.mkdir(exist_ok=True)
+        tempfile.tempdir = str(scratch)
+        try:
+            route = "cad" if job.geometry.kind == "lattice" else cfg.TPMS_ROUTE
+            if job.geometry.kind == "lattice":
+                remesh_hmax = cfg.LATTICE_REMESH_HMAX_RATIO * cfg.CELL_SIZE * mesh_scale
+                mesh_size = cfg.LATTICE_MESH_SIZE_RATIO * cfg.CELL_SIZE * mesh_scale
+            else:
+                remesh_hmax = cfg.TPMS_REMESH_HMAX_RATIO * cfg.CELL_SIZE * mesh_scale
+                mesh_size = cfg.TPMS_MESH_SIZE_RATIO * cfg.CELL_SIZE * mesh_scale
 
-        cq.exporters.export(shape, "shape.step")
+            if route == "grid":
+                # mmg now and then cannot rebuild a valid mesh from the cut of
+                # one particular sampling; the next sampling up usually goes
+                # through, so try those before giving the cell up
+                for attempt, resolution in enumerate(cfg.TPMS_RESOLUTIONS):
+                    premesh, achieved, parameters = _build_tpms_grid(job, resolution)
+                    _check_density(job, achieved)
+                    if not is_periodic(premesh.points, tol=1e-8):
+                        raise RuntimeError(f"{job.label}: the cut of the implicit field "
+                                           f"is not periodic")
+                    try:
+                        remeshed = remesh_keeping_periodicity_for_fem(input_mesh=premesh,
+                                                                      hmax=remesh_hmax)
+                        break
+                    except MmgError:
+                        if attempt == len(cfg.TPMS_RESOLUTIONS) - 1:
+                            raise
+            else:
+                if job.geometry.kind == "lattice":
+                    shape, achieved, parameters = _build_lattice(job)
+                else:
+                    shape, achieved, parameters = _build_tpms(job)
+                _check_density(job, achieved)
 
-        rve = Rve(dim=cfg.CELL_SIZE, center=cfg.CENTER)
-        mesh_periodic(mesh_file="shape.step", rve=rve, list_phases=[Phase(shape)],
-                      size=mesh_size, order=1, output_file="mesh.vtk")
+                cq.exporters.export(shape, "shape.step")
+                rve = Rve(dim=cfg.CELL_SIZE, center=cfg.CENTER)
+                mesh_periodic(mesh_file="shape.step", rve=rve, list_phases=[Phase(shape)],
+                              size=mesh_size, order=1, output_file="mesh.vtk")
+                premesh = pv.read("mesh.vtk")
+                parameters["mesh_size"] = mesh_size
+                remeshed = remesh_keeping_periodicity_for_fem(input_mesh=premesh,
+                                                              hmax=remesh_hmax)
 
-        remeshed = remesh_keeping_periodicity_for_fem(input_mesh=pv.read("mesh.vtk"),
-                                                      hmax=remesh_hmax)
-        remeshed.save("remeshed.vtk")
+            bodies = periodic_component_count(remeshed)
+            if bodies != 1:
+                raise ConnectivityError(
+                    f"{job.label}: {bodies} separate bodies once opposite faces are "
+                    f"identified, this is not a connected structure"
+                )
+            # the mesh is what the FEA sees, so its density is checked as well
+            mesh_density = float(remeshed.volume) / cfg.CELL_SIZE ** 3
+            if (abs(mesh_density - job.density)
+                    > MESH_DENSITY_RELATIVE_TOLERANCE * job.density):
+                raise DensityError(
+                    f"{job.label}: the mesh has density {mesh_density:.4f} for "
+                    f"{job.density:.4f} asked"
+                )
+
+            remeshed.save("remeshed.vtk")
+        finally:
+            tempfile.tempdir = previous_tempdir
+            shutil.rmtree(scratch, ignore_errors=True)
 
         info = {
             "geometry": job.geometry.slug,
             "kind": job.geometry.kind,
             "surface_or_class": job.geometry.name,
             "part_type": job.geometry.part_type,
+            "route": route,
             "cell_size": cfg.CELL_SIZE,
             "target_density": job.density,
             "achieved_density": achieved,
             "density_error": achieved - job.density,
+            "mesh_density": mesh_density,
             "mesh_scale": mesh_scale,
-            "mesh_size": mesh_size,
             "remesh_hmax": remesh_hmax,
             "n_nodes": int(remeshed.n_points),
             "n_cells": int(remeshed.n_cells),
@@ -178,12 +353,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     cfg.add_common_arguments(parser)
-    parser.add_argument("--mesh-scale", type=float, default=1.0, metavar="FACTOR",
+    parser.add_argument("--mesh-scale", type=float, default=cfg.MESH_SCALE, metavar="FACTOR",
                         help="multiply the gmsh size and the mmg hmax by FACTOR. "
-                             "1.0 reproduces belem-private's resolution, which gives "
-                             "roughly 90k nodes for a strut lattice and 380k for a TPMS "
-                             "sheet on a 5 mm cell. Raise it to make the campaign "
-                             "tractable, and report the value used.")
+                             "1.0 reproduces belem-private's resolution. Defaults to "
+                             "article_config.MESH_SCALE, the value the convergence "
+                             "check settled on.")
     args = parser.parse_args()
 
     jobs = cfg.select_jobs(args.shard, args.shards, args.only, args.densities)
@@ -191,46 +365,30 @@ def main() -> None:
     if args.dry_run:
         return
 
+    cfg.limit_threads(args.threads)
     payloads = [(job, args.root, args.force, args.mesh_scale) for job in jobs]
-    failures: List[dict] = []
+    failed = 0
     done = 0
+    report: Optional[Path] = None
+    for payload, result in cfg.run_pool(_worker, payloads, args.workers, args.timeout):
+        done += 1
+        label = payload[0].label
+        if result["status"] == "failed":
+            failed += 1
+            report = cfg.record_failure(args.root, "mesh", cfg.shard_tag(args), label, result["error"])
+            print(f"[{done}/{len(jobs)}] FAILED  {label}", flush=True)
+        elif result["status"] == "skipped":
+            print(f"[{done}/{len(jobs)}] skipped {label}", flush=True)
+        else:
+            print(f"[{done}/{len(jobs)}] {label:<44s} "
+                  f"density {100 * result['achieved_density']:5.2f}% "
+                  f"(target {100 * result['target_density']:.0f}%)  "
+                  f"{result['n_nodes']:>7d} nodes  {result['seconds']:6.1f}s", flush=True)
 
-    if args.workers <= 1:
-        results = (_worker(p) for p in payloads)
-        for result in results:
-            done += 1
-            _report(result, done, len(jobs), failures)
-    else:
-        # spawn rather than fork: gmsh holds global state that does not survive
-        # being forked into several processes
-        context = multiprocessing.get_context("spawn")
-        with ProcessPoolExecutor(max_workers=args.workers, mp_context=context,
-                                 max_tasks_per_child=1) as pool:
-            futures = [pool.submit(_worker, p) for p in payloads]
-            for future in as_completed(futures):
-                done += 1
-                _report(future.result(), done, len(jobs), failures)
-
-    print(f"\nmeshed {len(jobs) - len(failures)} of {len(jobs)}, {len(failures)} failed")
-    if failures:
-        report = args.root / f"mesh_failures_shard{args.shard}.log"
-        report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text("\n\n".join(f"{f['job']}\n{f['error']}" for f in failures))
+    print(f"\nmeshed {len(jobs) - failed} of {len(jobs)}, {failed} failed")
+    if failed:
         print(f"failure details written to {report}")
         sys.exit(1)
-
-
-def _report(result: dict, done: int, total: int, failures: list) -> None:
-    if result["status"] == "failed":
-        failures.append(result)
-        print(f"[{done}/{total}] FAILED  {result['job']}", flush=True)
-    elif result["status"] == "skipped":
-        print(f"[{done}/{total}] skipped {result['job']}", flush=True)
-    else:
-        print(f"[{done}/{total}] {result['job']:<44s} "
-              f"density {100 * result['achieved_density']:5.2f}% "
-              f"(target {100 * result['target_density']:.0f}%)  "
-              f"{result['n_nodes']:>7d} nodes  {result['seconds']:6.1f}s", flush=True)
 
 
 if __name__ == "__main__":

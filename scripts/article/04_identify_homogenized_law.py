@@ -255,7 +255,7 @@ def main() -> None:
 
     print(f"\nidentified {len(jobs) - len(failures)} of {len(jobs)}, {len(failures)} failed")
     if failures:
-        report = args.root / f"identification_failures_shard{args.shard}.log"
+        report = args.root / f"identification_failures_shard{cfg.shard_tag(args)}.log"
         report.parent.mkdir(parents=True, exist_ok=True)
         report.write_text("\n\n".join(f"{f['job']}\n{f['error']}" for f in failures))
         print(f"failure details written to {report}")

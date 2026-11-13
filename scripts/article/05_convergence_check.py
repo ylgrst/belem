@@ -53,14 +53,12 @@ import argparse
 import csv
 import importlib.util
 import json
-import multiprocessing
 import sys
 import time
 import traceback
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from types import ModuleType
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -317,7 +315,7 @@ def main() -> None:
 
     print(f"convergence: {len(jobs)} cells at {len(args.mesh_scales)} mesh scales "
           f"= {len(payloads)} runs "
-          f"(shard {args.shard + 1} of {args.shards}, {args.workers} worker process(es))",
+          f"({cfg.shard_label(args)}, {args.workers} worker process(es))",
           flush=True)
     if args.nonlinear_load_case:
         print(f"including the {args.nonlinear_load_case} load case at each scale", flush=True)
@@ -326,46 +324,31 @@ def main() -> None:
             print(f"    {job.geometry.slug:<34s} {job.density_percent:>2d}%  scale {scale:g}")
         return
 
-    failures: List[dict] = []
+    cfg.limit_threads(args.threads)
+    failed = 0
     done = 0
-    if args.workers <= 1:
-        for payload in payloads:
-            done += 1
-            _report(_worker(payload), done, len(payloads), failures)
-    else:
-        context = multiprocessing.get_context("spawn")
-        with ProcessPoolExecutor(max_workers=args.workers, mp_context=context,
-                                 max_tasks_per_child=1) as pool:
-            futures = [pool.submit(_worker, p) for p in payloads]
-            for future in as_completed(futures):
-                done += 1
-                _report(future.result(), done, len(payloads), failures)
+    report: Optional[Path] = None
+    for payload, result in cfg.run_pool(_worker, payloads, args.workers, args.timeout):
+        done += 1
+        job, _, scale, *_ = payload
+        if result["status"] == "failed":
+            failed += 1
+            report = cfg.record_failure(args.root, "convergence", cfg.shard_tag(args),
+                                        f"{job.label} scale {scale:g}", result["error"])
+            print(f"[{done}/{len(payloads)}] FAILED  {job.label} scale {scale:g}", flush=True)
+        elif result["status"] == "skipped":
+            print(f"[{done}/{len(payloads)}] skipped {job.label} scale {scale:g}", flush=True)
+        else:
+            print(f"[{done}/{len(payloads)}] {job.label:<44s} scale {scale:<4g} "
+                  f"{result['n_nodes']:>7d} nodes  {result['seconds']:6.1f}s", flush=True)
 
-    print(f"\ncompleted {len(payloads) - len(failures)} of {len(payloads)}, "
-          f"{len(failures)} failed\n")
-    if failures:
-        report = args.root / f"convergence_failures_shard{args.shard}.log"
-        report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text("\n\n".join(f"{f['job']} scale {f['mesh_scale']}\n{f['error']}"
-                                      for f in failures))
+    print(f"\ncompleted {len(payloads) - failed} of {len(payloads)}, {failed} failed\n")
+    if failed:
         print(f"failure details written to {report}")
 
     write_report(build_report(jobs, args.root, args.mesh_scales), args.root, args.tolerance)
-    if failures:
+    if failed:
         sys.exit(1)
-
-
-def _report(result: dict, done: int, total: int, failures: List[dict]) -> None:
-    if result["status"] == "failed":
-        failures.append(result)
-        print(f"[{done}/{total}] FAILED  {result['job']} scale {result['mesh_scale']:g}",
-              flush=True)
-    elif result["status"] == "skipped":
-        print(f"[{done}/{total}] skipped {result['job']} scale {result['mesh_scale']:g}",
-              flush=True)
-    else:
-        print(f"[{done}/{total}] {result['job']:<44s} scale {result['mesh_scale']:<4g} "
-              f"{result['n_nodes']:>7d} nodes  {result['seconds']:6.1f}s", flush=True)
 
 
 if __name__ == "__main__":

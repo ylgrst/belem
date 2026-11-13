@@ -11,29 +11,37 @@ For each geometry and density this runs
 * the nine non linear load cases: six monotonic ones that feed the yield surface
   identification, and three cyclic ones that feed the homogenised law
 
+A non linear run stores every field at every Gauss point for each of its
+hundred or more increments, about 3 GB for a 14 000 node mesh and ten times that
+for a TPMS cell, which over the campaign adds up to tens of terabytes. Nothing
+downstream reads the fields: steps 3 and 4 work on volume averages. So each run
+is reduced to those averages as soon as it ends, with the same functions step 3
+used to call, and its archive is deleted. Pass --keep-fields to keep the
+archives of the runs you want to look at, with --only and --densities.
+
 The bulk material is whichever alloy article_config.MATERIAL names, see the
 materials package. Every run prints the properties it used.
 
-Sharding is per computation rather than per geometry, so a machine that draws
-several expensive load cases is not left behind. Across four machines:
+Sharding is per cell, a geometry at a density, the same split as the mesh step,
+so each machine computes on the meshes it generated. Across four machines:
 
     python 02_run_all_fea_computations.py --root /data/article --shard 0 --shards 4 --workers 4
     python 02_run_all_fea_computations.py --root /data/article --shard 1 --shards 4 --workers 4
     ...
 
-Pick --workers to suit memory rather than core count: each process holds a full
-factorised stiffness matrix.
+Pick --workers to suit memory as well as core count: each process holds a full
+factorised stiffness matrix. --threads caps the solver threads of each process,
+and --workers times --threads should not exceed the physical cores. See
+launch_campaign.sh, which sizes both from the machine it runs on.
 """
 from __future__ import annotations
 
 import argparse
-import multiprocessing
 import sys
 import time
 import traceback
-from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import List, NamedTuple, Tuple
+from typing import List, NamedTuple, Optional, Tuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -98,13 +106,49 @@ def run_linear(task: Task, root: Path) -> dict:
             young_modulus=float(props[0]),
             poisson_ratio=float(props[1]),
         )
+    # A cell that does not carry load in some direction, or that holds loose
+    # material, shows up here as a stiffness tensor that is not positive
+    # definite. Better to stop than to hand step 4 a tensor it will invert.
+    eigenvalues = np.linalg.eigvalsh(0.5 * (stiffness + stiffness.T))
+    if not np.all(np.isfinite(stiffness)) or eigenvalues.min() <= 0.0:
+        raise ValueError(
+            f"{task.label}: effective stiffness tensor is not positive definite, "
+            f"smallest eigenvalue {eigenvalues.min():.3e}"
+        )
     np.savetxt(output, stiffness)
 
     return {"seconds": time.time() - started}
 
 
-def run_load_case(task: Task, root: Path) -> dict:
-    """One non linear load case, written where step 3 expects to find it"""
+def reduce_load_case(directory: Path, load_case: str) -> None:
+    """Reduce the field archive of one load case to the arrays steps 3 and 4 read
+
+    Writes exactly the files belem.fem.postprocess.
+    postprocess_all_homogenization_computations writes for this load case, by
+    calling the same two functions on the same archive.
+    """
+    import fedoo as fd
+    import numpy as np
+    from belem.fem.postprocess import (
+        StrainFromDataset,
+        analyse_last_frame,
+        compute_all_arrays_from_data_fields,
+    )
+
+    component, node, variable = cfg.LOAD_CASE_RESPONSE[load_case]
+    data = fd.read_data(str(directory / f"{load_case}.fdz"))
+
+    for name, value in zip(cfg.LAST_FRAME_SCALARS, analyse_last_frame(data)):
+        np.savetxt(directory / f"{name}.txt", np.array([value]))
+    arrays = compute_all_arrays_from_data_fields(
+        dataset=data, component=component,
+        strain_from_dataset=StrainFromDataset(node, variable))
+    for name in cfg.REDUCED_ARRAYS:
+        np.savetxt(directory / f"{name}.txt", arrays[name])
+
+
+def run_load_case(task: Task, root: Path, keep_fields: bool = False) -> dict:
+    """One non linear load case, reduced to the arrays step 3 expects to find"""
     from belem.fem.fea import Load, run_fea_computation
 
     directory = task.job.directory(root) / task.load_case
@@ -125,11 +169,15 @@ def run_load_case(task: Task, root: Path) -> dict:
             output_file_name=task.load_case,
             load_list=loads,
         )
+        solved = time.time()
+        reduce_load_case(directory, task.load_case)
+        if not keep_fields:
+            (directory / f"{task.load_case}.fdz").unlink()
 
-    return {"seconds": time.time() - started}
+    return {"seconds": time.time() - started, "solve_seconds": solved - started}
 
 
-def run_one(task: Task, root: Path, force: bool) -> dict:
+def run_one(task: Task, root: Path, force: bool, keep_fields: bool = False) -> dict:
     """Run one computation, skipping it when its output is already present"""
     if task.load_case == LINEAR_TASK:
         marker_dir = task.job.directory(root)
@@ -144,17 +192,17 @@ def run_one(task: Task, root: Path, force: bool) -> dict:
     if task.load_case == LINEAR_TASK:
         info = run_linear(task, root)
     else:
-        info = run_load_case(task, root)
+        info = run_load_case(task, root, keep_fields)
 
     cfg.write_status(marker_dir, step, {"task": task.label, **info})
 
     return {"task": task.label, "status": "done", **info}
 
 
-def _worker(payload: Tuple[Task, Path, bool]) -> dict:
-    task, root, force = payload
+def _worker(payload: Tuple[Task, Path, bool, bool]) -> dict:
+    task, root, force, keep_fields = payload
     try:
-        return run_one(task, root, force)
+        return run_one(task, root, force, keep_fields)
     except Exception:
         return {"task": task.label, "status": "failed", "error": traceback.format_exc()}
 
@@ -166,17 +214,22 @@ def main() -> None:
     parser.add_argument("--load-cases", nargs="+", default=list(cfg.LOAD_CASES),
                         choices=list(cfg.LOAD_CASES), metavar="NAME",
                         help="restrict to these load cases")
+    parser.add_argument("--keep-fields", action="store_true",
+                        help="keep the field archive of each run instead of deleting it "
+                             "once reduced; gigabytes per run, so restrict the selection")
     parser.add_argument("--no-linear", action="store_true",
                         help="skip the linear homogenisation, which step 4 requires")
     args = parser.parse_args()
 
-    jobs = cfg.select_jobs(0, 1, args.only, args.densities)
-    tasks = build_tasks(jobs, args.load_cases, not args.no_linear)
-    # shard the computations, not the geometries, so the load balances better
-    mine = tasks[args.shard::args.shards]
+    # Shard by cell, exactly as the mesh step does, so that a machine computes on
+    # the meshes it generated itself and two machines need no shared storage.
+    total = len(build_tasks(cfg.select_jobs(only=args.only, densities=args.densities),
+                            args.load_cases, not args.no_linear))
+    jobs = cfg.select_jobs(args.shard, args.shards, args.only, args.densities)
+    mine = build_tasks(jobs, args.load_cases, not args.no_linear)
 
-    print(f"FEA: {len(mine)} of {len(tasks)} computations "
-          f"(shard {args.shard + 1} of {args.shards}, {args.workers} worker process(es))",
+    print(f"FEA: {len(mine)} of {total} computations "
+          f"({cfg.shard_label(args)}, {args.workers} worker process(es))",
           flush=True)
     print(cfg.material().describe(), flush=True)
     if args.dry_run:
@@ -184,40 +237,27 @@ def main() -> None:
             print(f"    {task.label}")
         return
 
-    payloads = [(task, args.root, args.force) for task in mine]
-    failures: List[dict] = []
+    cfg.limit_threads(args.threads)
+    payloads = [(task, args.root, args.force, args.keep_fields) for task in mine]
+    failed = 0
     done = 0
+    report: Optional[Path] = None
+    for payload, result in cfg.run_pool(_worker, payloads, args.workers, args.timeout):
+        done += 1
+        label = payload[0].label
+        if result["status"] == "failed":
+            failed += 1
+            report = cfg.record_failure(args.root, "fea", cfg.shard_tag(args), label, result["error"])
+            print(f"[{done}/{len(mine)}] FAILED  {label}", flush=True)
+        elif result["status"] == "skipped":
+            print(f"[{done}/{len(mine)}] skipped {label}", flush=True)
+        else:
+            print(f"[{done}/{len(mine)}] {label:<58s} {result['seconds']:8.1f}s", flush=True)
 
-    if args.workers <= 1:
-        for payload in payloads:
-            done += 1
-            _report(_worker(payload), done, len(mine), failures)
-    else:
-        context = multiprocessing.get_context("spawn")
-        with ProcessPoolExecutor(max_workers=args.workers, mp_context=context,
-                                 max_tasks_per_child=1) as pool:
-            futures = [pool.submit(_worker, p) for p in payloads]
-            for future in as_completed(futures):
-                done += 1
-                _report(future.result(), done, len(mine), failures)
-
-    print(f"\ncompleted {len(mine) - len(failures)} of {len(mine)}, {len(failures)} failed")
-    if failures:
-        report = args.root / f"fea_failures_shard{args.shard}.log"
-        report.parent.mkdir(parents=True, exist_ok=True)
-        report.write_text("\n\n".join(f"{f['task']}\n{f['error']}" for f in failures))
+    print(f"\ncompleted {len(mine) - failed} of {len(mine)}, {failed} failed")
+    if failed:
         print(f"failure details written to {report}")
         sys.exit(1)
-
-
-def _report(result: dict, done: int, total: int, failures: List[dict]) -> None:
-    if result["status"] == "failed":
-        failures.append(result)
-        print(f"[{done}/{total}] FAILED  {result['task']}", flush=True)
-    elif result["status"] == "skipped":
-        print(f"[{done}/{total}] skipped {result['task']}", flush=True)
-    else:
-        print(f"[{done}/{total}] {result['task']:<58s} {result['seconds']:8.1f}s", flush=True)
 
 
 if __name__ == "__main__":
