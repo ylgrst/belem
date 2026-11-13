@@ -49,6 +49,10 @@ import article_config as cfg
 
 LINEAR_TASK = "linear_homogenisation"
 
+# Smallest eigenvalue accepted for an effective stiffness tensor, as a fraction
+# of the bulk Young modulus.
+MIN_RELATIVE_STIFFNESS = 1.0e-6
+
 
 class Task(NamedTuple):
     """One computation: either the linear homogenisation, or one load case"""
@@ -109,11 +113,15 @@ def run_linear(task: Task, root: Path) -> dict:
     # A cell that does not carry load in some direction, or that holds loose
     # material, shows up here as a stiffness tensor that is not positive
     # definite. Better to stop than to hand step 4 a tensor it will invert.
+    # The bound is relative to the bulk modulus because a cell with no stiffness
+    # comes out as rounding noise of either sign, not as an exact zero. A real
+    # cell at 5 percent density is three orders of magnitude above it.
     eigenvalues = np.linalg.eigvalsh(0.5 * (stiffness + stiffness.T))
-    if not np.all(np.isfinite(stiffness)) or eigenvalues.min() <= 0.0:
+    floor = MIN_RELATIVE_STIFFNESS * float(props[0])
+    if not np.all(np.isfinite(stiffness)) or eigenvalues.min() <= floor:
         raise ValueError(
             f"{task.label}: effective stiffness tensor is not positive definite, "
-            f"smallest eigenvalue {eigenvalues.min():.3e}"
+            f"smallest eigenvalue {eigenvalues.min():.3e} MPa for a floor of {floor:.3e}"
         )
     np.savetxt(output, stiffness)
 

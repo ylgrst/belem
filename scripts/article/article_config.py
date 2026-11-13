@@ -109,6 +109,12 @@ TPMS_RESOLUTION = 50
 # with is recorded in its mesh_info.json.
 TPMS_RESOLUTIONS: Tuple[int, ...] = (TPMS_RESOLUTION, 60, 70)
 
+# Seconds one mmg call may take at mesh scale 1 before the cell is retried at
+# the next sampling; divided by the cube of the mesh scale, as the element
+# count is. A call that works takes about five minutes at scale 1 and under one
+# at scale 2.
+MMG_TIMEOUT = 1800.0
+
 # How a TPMS cell becomes a mesh.
 #
 #   grid   cut the part out of the sampled implicit field as tetrahedra, then

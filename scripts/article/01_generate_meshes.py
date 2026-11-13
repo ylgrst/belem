@@ -30,6 +30,7 @@ import importlib
 import importlib.resources
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -70,6 +71,26 @@ MESH_DENSITY_RELATIVE_TOLERANCE = 0.25
 PERIODIC_MATCH_DECIMALS = 6
 
 
+class _SubprocessWithTimeout:
+    """Stand in for the subprocess module that bounds every mmg call
+
+    microgen starts mmg through subprocess.check_output with no time limit, and
+    mmg sometimes never returns. Swapped in for microgen.external's reference to
+    the module, inside the process of one job only, this turns a stuck mmg into
+    a TimeoutExpired the job can react to.
+    """
+
+    def __init__(self, timeout: float) -> None:
+        self._timeout = timeout
+
+    def check_output(self, *args: object, **kwargs: object) -> object:
+        kwargs.setdefault("timeout", self._timeout)
+        return subprocess.check_output(*args, **kwargs)  # type: ignore[call-overload]
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(subprocess, name)
+
+
 class DensityError(RuntimeError):
     """The cell built does not have the density that was asked for"""
 
@@ -93,14 +114,21 @@ def _check_density(job: cfg.Job, achieved: float) -> None:
         )
 
 
-def periodic_component_count(mesh: "pv.UnstructuredGrid") -> int:
-    """Number of connected bodies in a periodic cell
+def periodic_connectivity(mesh: "pv.UnstructuredGrid") -> Tuple[int, Tuple[bool, bool, bool]]:
+    """Number of connected bodies in a periodic cell, and whether it spans each axis
 
-    Counted with the opposite faces of the bounding box identified, because a
-    unit cell is routinely made of several pieces that only join through the
-    periodicity, a strut cut by a face for instance. More than one body after
-    that identification means loose material, which leaves the stiffness matrix
-    singular.
+    Bodies are counted with the opposite faces of the cell identified,
+    because a unit cell is routinely made of several pieces that only join
+    through the periodicity, a strut cut by a face for instance. More than one
+    body after that identification means loose material, which leaves the
+    stiffness matrix singular.
+
+    One body is not enough. The eight corner pieces of a cell are a single body
+    under periodicity even when nothing links that body to its own images in
+    the neighbouring cells, and such a cell carries no load at all. So the cell
+    must also span each axis: with the identification of that one pair of faces
+    left out, some node of the lower face must still be connected to its image
+    on the upper face.
     """
     import numpy as np
     from scipy.sparse import coo_matrix
@@ -108,18 +136,23 @@ def periodic_component_count(mesh: "pv.UnstructuredGrid") -> int:
 
     points = np.asarray(mesh.points)
     n_points = len(points)
-    rows = []
-    cols = []
 
     # a star of edges from the first node of each cell connects its nodes
+    cell_rows = []
+    cell_cols = []
     for cells in mesh.cells_dict.values():
         for column in range(1, cells.shape[1]):
-            rows.append(cells[:, 0])
-            cols.append(cells[:, column])
+            cell_rows.append(cells[:, 0])
+            cell_cols.append(cells[:, column])
+    cell_edges = np.column_stack([np.concatenate(cell_rows), np.concatenate(cell_cols)])
 
-    lower = points.min(axis=0)
-    upper = points.max(axis=0)
+    # The faces are those of the cell, not of the bounding box of the mesh: a
+    # blob floating in the middle of the cell has a bounding box too, and its
+    # extreme nodes must not pass for nodes on a periodic face.
+    lower = np.asarray(cfg.CENTER) - 0.5 * cfg.CELL_SIZE
+    upper = np.asarray(cfg.CENTER) + 0.5 * cfg.CELL_SIZE
     tolerance = 10.0 ** -PERIODIC_MATCH_DECIMALS
+    image_pairs = []
     for axis in range(3):
         others = [a for a in range(3) if a != axis]
         on_lower = np.flatnonzero(np.abs(points[:, axis] - lower[axis]) < tolerance)
@@ -130,22 +163,27 @@ def periodic_component_count(mesh: "pv.UnstructuredGrid") -> int:
         keys = np.round(points[on_lower][:, others], PERIODIC_MATCH_DECIMALS).tolist()
         pairs = [(node, images[tuple(key)]) for node, key in zip(on_lower.tolist(), keys)
                  if tuple(key) in images]
-        if pairs:
-            pair_array = np.asarray(pairs)
-            rows.append(pair_array[:, 0])
-            cols.append(pair_array[:, 1])
+        image_pairs.append(np.asarray(pairs, dtype=np.int64).reshape(-1, 2))
 
-    row = np.concatenate(rows)
-    col = np.concatenate(cols)
-    graph = coo_matrix((np.ones(len(row), dtype=np.int8), (row, col)),
-                       shape=(n_points, n_points))
+    def labels(identified_axes: Tuple[int, ...]) -> "np.ndarray":
+        edges = np.vstack([cell_edges] + [image_pairs[axis] for axis in identified_axes])
+        graph = coo_matrix((np.ones(len(edges), dtype=np.int8), (edges[:, 0], edges[:, 1])),
+                           shape=(n_points, n_points))
+        return connected_components(graph, directed=False)[1]
+
     # nodes no cell uses would each count as a body of their own
     used = np.zeros(n_points, dtype=bool)
-    used[row] = True
-    used[col] = True
-    _, labels = connected_components(graph, directed=False)
+    used[cell_edges.ravel()] = True
+    bodies = int(len(np.unique(labels((0, 1, 2))[used])))
 
-    return int(len(np.unique(labels[used])))
+    spans = []
+    for axis in range(3):
+        open_labels = labels(tuple(a for a in range(3) if a != axis))
+        across = image_pairs[axis]
+        spans.append(bool(len(across)) and bool(
+            np.any(open_labels[across[:, 0]] == open_labels[across[:, 1]])))
+
+    return bodies, (spans[0], spans[1], spans[2])
 
 
 def _lattice_radius_fit(name: str) -> Callable[[float], float]:
@@ -241,8 +279,8 @@ def generate_one(job: cfg.Job, root: Path, force: bool, mesh_scale: float = 1.0)
     import pyvista as pv
     from microgen import Phase, Rve, mesh_periodic
     from microgen.mesh import is_periodic
-    from microgen.external import MmgError
-    from microgen.remesh import remesh_keeping_periodicity_for_fem
+    from microgen import external
+    from microgen.remesh import OutputMeshNotPeriodicError, remesh_keeping_periodicity_for_fem
 
     started = time.time()
     # microgen's remesher leaves its intermediate .mesh files behind in the
@@ -263,21 +301,28 @@ def generate_one(job: cfg.Job, root: Path, force: bool, mesh_scale: float = 1.0)
                 mesh_size = cfg.TPMS_MESH_SIZE_RATIO * cfg.CELL_SIZE * mesh_scale
 
             if route == "grid":
-                # mmg now and then cannot rebuild a valid mesh from the cut of
-                # one particular sampling; the next sampling up usually goes
-                # through, so try those before giving the cell up
+                # mmg now and then fails on the cut of one particular sampling:
+                # it stops, never returns, or gives back a mesh that lost its
+                # periodicity. The next sampling up usually goes through, so try
+                # those before giving the cell up.
+                external.subprocess = _SubprocessWithTimeout(  # type: ignore[attr-defined]
+                    cfg.MMG_TIMEOUT / mesh_scale ** 3)
                 for attempt, resolution in enumerate(cfg.TPMS_RESOLUTIONS):
+                    last_attempt = attempt == len(cfg.TPMS_RESOLUTIONS) - 1
                     premesh, achieved, parameters = _build_tpms_grid(job, resolution)
                     _check_density(job, achieved)
                     if not is_periodic(premesh.points, tol=1e-8):
-                        raise RuntimeError(f"{job.label}: the cut of the implicit field "
-                                           f"is not periodic")
+                        if last_attempt:
+                            raise RuntimeError(f"{job.label}: the cut of the implicit "
+                                               f"field is not periodic")
+                        continue
                     try:
                         remeshed = remesh_keeping_periodicity_for_fem(input_mesh=premesh,
                                                                       hmax=remesh_hmax)
                         break
-                    except MmgError:
-                        if attempt == len(cfg.TPMS_RESOLUTIONS) - 1:
+                    except (external.MmgError, OutputMeshNotPeriodicError,
+                            subprocess.TimeoutExpired):
+                        if last_attempt:
                             raise
             else:
                 if job.geometry.kind == "lattice":
@@ -295,11 +340,17 @@ def generate_one(job: cfg.Job, root: Path, force: bool, mesh_scale: float = 1.0)
                 remeshed = remesh_keeping_periodicity_for_fem(input_mesh=premesh,
                                                               hmax=remesh_hmax)
 
-            bodies = periodic_component_count(remeshed)
+            bodies, spans = periodic_connectivity(remeshed)
             if bodies != 1:
                 raise ConnectivityError(
                     f"{job.label}: {bodies} separate bodies once opposite faces are "
                     f"identified, this is not a connected structure"
+                )
+            if not all(spans):
+                missing = ", ".join(name for name, spanned in zip("xyz", spans) if not spanned)
+                raise ConnectivityError(
+                    f"{job.label}: the cell is not connected to its neighbours along "
+                    f"{missing}, it carries no load in that direction"
                 )
             # the mesh is what the FEA sees, so its density is checked as well
             mesh_density = float(remeshed.volume) / cfg.CELL_SIZE ** 3
