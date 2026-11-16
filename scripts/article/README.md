@@ -10,10 +10,9 @@ in an additively manufactured nickel superalloy.
 | TPMS surfaces x parts | 11 x 3 = 33 |
 | geometries | 38 |
 | densities | 10 (5 to 50 percent in steps of 5) |
-| meshes | 380 |
-| linear homogenisations | 380 |
-| non linear FEA runs | 3420 (9 load cases each) |
-| law identifications | 380 |
+| cells, a geometry at a density | 380 |
+| cells that are structures, see Which cells exist | 280 |
+| non linear FEA runs | 2520 (9 load cases for each of those) |
 
 `python article_config.py` prints the campaign, `python materials/inconel718.py`
 prints the material. Both are as built, see Bulk material below.
@@ -24,124 +23,196 @@ Run them in order; each reads what the previous one wrote.
 
 | script | produces |
 | --- | --- |
-| `01_generate_meshes.py` | CAD, periodic mesh, remeshed mesh, achieved density |
-| `02_run_all_fea_computations.py` | effective stiffness tensor, 9 fdz result files |
-| `03_postprocess_all.py` | reduced arrays, response and hardening plots, yield surface |
+| `01_generate_meshes.py` | periodic mesh, achieved density, checked for connectivity |
+| `02_run_all_fea_computations.py` | effective stiffness tensor, reduced arrays of the 9 non linear runs |
+| `03_postprocess_all.py` | response and hardening plots, yield surface |
 | `04_identify_homogenized_law.py` | identified EPCHG parameters, fit quality plots |
+
+`launch_campaign.sh` runs the four of them for one machine's share of the
+campaign, and `curta_campaign.sbatch` does the same for one cell per Slurm array
+task. See Running the campaign below.
 
 `05_convergence_check.py` sits beside them rather than in the chain. Checking
 convergence on every geometry, density and load case would cost more than the
 campaign it justifies, so it exploits the fact that mesh convergence here is set
 by how well the ligament cross section is resolved, which shows in the linear
 effective stiffness just as sharply as in the plastic response and costs seconds
-per run instead of minutes. The default sweep is therefore exhaustive in geometry
-and density but linear only, which is cheap enough to cover every cell rather than
-a sample. `--nonlinear-load-case` adds a load case per scale for spot checks where
-the linear result converged slowest.
+per run instead of hours. The default sweep is therefore exhaustive in geometry
+and density but linear only. `--nonlinear-load-case` adds a load case per scale
+for spot checks where the linear result converged slowest.
 
 Steps 2, 3 and 4 refuse to start on a cell whose inputs are missing, and name what
 to run first.
+
+## Which cells exist
+
+Not every geometry is a structure at every density, and the mesh step refuses
+the ones that are not rather than hand the solver something meaningless. A cell
+is kept only if
+
+* the density reached is the one asked for, to 0.002,
+* it is a single body once opposite faces of the cell are identified, with no
+  loose island,
+* it is connected to its own images in the neighbouring cells along x, y and z.
+
+The last two are what the skeletal parts of the TPMS fail at low density. The
+level set that defines a skeletal part shrinks as the density drops and at some
+point pinches off. For schwarz_p this happens at 21.3 percent, the volume
+fraction of cos x + cos y + cos z > 1: below it each cell holds one blob that
+touches nothing. The linear step adds a last guard and refuses an effective
+stiffness tensor that is not positive definite.
+
+At mesh scale 2, 280 of the 380 cells are kept. All 50 strut lattice cells are,
+and 230 of the 330 TPMS cells. Of the 100 others, 83 are loose or unconnected
+skeletal parts, 3 ask for a density the surface cannot reach, and 14 are cells
+mmg could not mesh at any of the three samplings tried, mostly at 5 or 50
+percent. The reason for each is in the convergence failure log, and
+`campaign_cells.py` lists the kept ones.
+
+| part | densities left out as loose or unconnected, percent |
+| --- | --- |
+| lidinoid upper skeletal | 5 to 45 |
+| honeycomb lower skeletal | 5 to 45 |
+| neovius, both skeletal | 5 to 40 |
+| pmy, both skeletal | 5 to 30 |
+| schoen_frd upper skeletal | 5 to 30 |
+| lidinoid lower skeletal | 5 to 25 |
+| schwarz_p, both skeletal | 5 to 20 |
+| split_p upper skeletal | 10 to 25 |
+| schoen_frd lower skeletal | 15 and 20 |
+| fischer_koch_s, both skeletal, and split_p lower skeletal | 5 and 10 |
+| honeycomb upper skeletal | 30, 40 and 45 |
+| schoen_frd sheet | 45 and 50 |
+| schoen_iwp lower skeletal | 10 |
+
+## How a TPMS cell is meshed
+
+Strut lattices follow belem-private's recipe: CAD, STEP, gmsh, then mmg keeping
+the periodicity. TPMS cells skip the CAD: the part is cut out of the sampled
+implicit field as tetrahedra and handed to the same mmg remeshing. Both routes
+start from the same sampled surfaces, and at 30 percent and mesh scale 2 they
+give the same effective Young modulus to 0.06 percent for the gyroid sheet, 0.01
+for the neovius sheet and 0.04 for the schwarz_p upper skeletal.
+
+The CAD route builds one CAD face per sampled triangle, and that is where it
+breaks down: schwarz_d gives STEP files above 100 MB that gmsh does not get
+through, the upper skeletal parts of schoen_frd and schoen_iwp fail to sew into
+a shell at any resolution, and a cell that does work takes five to ten times
+longer. `TPMS_ROUTE = "cad"` in `article_config.py` brings it back.
+
+mmg sometimes fails on the cut of one particular sampling, by stopping, never
+returning, or returning a mesh that lost its periodicity. Each mmg call is
+bounded in time and such a cell is retried at 60 then 70 sampling points per
+cell instead of 50; `mesh_info.json` records the sampling a cell ended up with.
 
 ## Layout
 
 ```
 <root>/<geometry>/density<NN>/
-    mesh/shape.step  mesh.vtk  remeshed.vtk  mesh_info.json
+    mesh/remeshed.vtk  mesh_info.json    (and shape.step, mesh.vtk for a lattice)
     effective_stiffness_tensor.txt
-    <load case>/<load case>.fdz          FEA results
     <load case>/<array>.txt              reduced arrays
     dfa_params.txt                       identified yield surface
     all_stress_strain.png  all_hardening.png  ...
     identification/                      identified law and its inputs
 ```
 
-The `<load case>` subdirectories and the reduced array names are exactly what
-`belem.fem.postprocess.postprocess_all_homogenization_computations` expects, so
-that function is reused unchanged.
+A non linear run stores every field at every Gauss point for each of its hundred
+or more increments: 3 GB for a 14 000 node mesh, four times that for a typical
+TPMS cell, tens of terabytes over the campaign. Steps 3 and 4 only read volume
+averages, so step 2 reduces each run to those as soon as it ends, with the
+functions of `belem.fem.postprocess`, and deletes the archive. A finished cell
+weighs about 6 MB. `--keep-fields` keeps the archives of the cells you want to
+look at.
 
-## Running in parallel
+## Running the campaign
 
-Every script takes `--shard i --shards n`. Each worker enumerates the same
-campaign and takes a disjoint slice of it, so no coordination, queue or shared
-database is needed: the only thing the workers share is the output tree.
+The campaign is split by cell, a geometry at a density. A machine meshes,
+computes and postprocesses its own cells, so machines share no storage while
+they run, and the results are merged afterwards by copying the cell directories
+together.
 
-Across four machines or containers, with a shared or synced `--root`:
+On a workstation, `launch_campaign.sh ROOT SHARDS SHARD [SHARD ...]` runs the
+four steps for the listed parts of the campaign and sizes its process counts on
+the cores and the memory that are free. Two machines, the first taking two
+thirds:
 
 ```
-python 02_run_all_fea_computations.py --root /data/article --shard 0 --shards 4 --workers 6
-python 02_run_all_fea_computations.py --root /data/article --shard 1 --shards 4 --workers 6
-python 02_run_all_fea_computations.py --root /data/article --shard 2 --shards 4 --workers 6
-python 02_run_all_fea_computations.py --root /data/article --shard 3 --shards 4 --workers 6
+machine A:  nohup ./launch_campaign.sh /data/article 3 0 1 > campaign.log 2>&1 &
+machine B:  nohup ./launch_campaign.sh /data/article 3 2   > campaign.log 2>&1 &
 ```
 
-`--workers` adds process level parallelism inside one shard.
+On the curta cluster, one array task per kept cell:
+
+```
+sbatch --array=$(python campaign_cells.py --convergence-root ROOT) curta_campaign.sbatch
+```
+
+Every script also takes `--shard`, `--shards`, `--workers`, `--threads` and
+`--timeout` directly, `--only PATTERN` and `--densities 30 40` for a partial run,
+and `--dry-run` to see the work list.
 
 Details that matter:
 
-* Steps 1, 3 and 4 shard over the 380 geometry and density pairs. Step 2 shards
-  over the 3800 individual computations, because one geometry's nine load cases
-  are far from equal in cost and splitting them balances better.
-* Sharding is round robin, not contiguous blocks, so the expensive high density
-  cells spread evenly over the workers.
 * Every job records a `.<step>.done` marker once its real output is on disk.
-  Rerunning the same command skips finished work, so an interrupted or crashed
-  run is resumed by repeating it. `--force` redoes work anyway.
-* A failure never stops the shard. Failures are collected, the traceback is
-  written to `<root>/<step>_failures_shard<i>.log`, and the exit status is non
-  zero so a batch scheduler notices.
-* Each computation runs in its own working directory. This is not cosmetic: fedoo
-  writes a temporary `_mesh_.npz` into the current directory while building an fdz
-  archive, so two computations sharing a directory silently destroy each other's
-  temporary file and both fail.
-* Workers are spawned, not forked, because gmsh keeps global state that does not
-  survive being forked.
+  Rerunning the same command skips finished work, so an interrupted run is
+  resumed by repeating it. `--force` redoes work anyway.
+* Every job runs in a process of its own, under `--timeout`. A hung mesher or an
+  interpreter killed for lack of memory costs that job only.
+* A failure never stops a run. Each one is appended, with its traceback, to
+  `<root>/<step>_failures_shard<i>.log` as it happens, and the exit status is non
+  zero at the end.
+* One solver thread per process. A non linear run on a 14 000 node mesh takes
+  500 s on one thread and 290 s on twelve, so ten single threaded runs side by
+  side get through about six times the work of one run on all the cores. Memory
+  then decides how many runs fit: 7.8 GB for a 54 000 node TPMS cell.
+* Each computation runs in its own working directory, because fedoo writes
+  temporary files into the current one.
 
-Useful for a partial or test run: `--only PATTERN` (repeatable, matches the
-geometry slug), `--densities 30 40`, and `--dry-run` to see the work list.
+Two environments, `environment.yml` for steps 1 to 3 and
+`environment-identification.yml` for step 4, pin every version. The split is
+there because `belem.fem.identification` calls simcoon's file based solver,
+which simcoon removed in 2.1, while fedoo 1.1 requires simcoon 2.1. Step 4 fits
+a law to curves and runs no finite element computation, so it stays on simcoon
+2.0.1 and the rest moves to fedoo 1.1.0 and simcoon 2.4.0, which run the same
+non linear case in 325 s instead of 520 s and give the same stresses.
 
-## Cost, and the mesh resolution knob
+## Mesh resolution
 
-Measured on one 24 core machine, for a body centred cubic cell at 30 percent:
+`MESH_SCALE` in `article_config.py` multiplies the element sizes: smaller is
+finer, and 1.0 is belem-private's resolution. The convergence check ran every
+cell at scales 2, 1.5 and 1.25. Deviation of the effective Young and shear
+moduli from the scale 1.25 result, over the 274 cells that have all three:
 
-| `--mesh-scale` | nodes | mesh | effective E, deviation | one monotonic load case | one cyclic load case |
+| scale | median | 90th percentile | worst | cells within 2 percent | within 5 percent |
 | --- | --- | --- | --- | --- | --- |
-| 1.0 (belem-private resolution) | 88 075 | 35 s | reference | not measured | not measured |
-| 1.25 | 45 339 | 19 s | 1.23 percent | not measured | not measured |
-| 1.5 | 26 953 | 12 s | 2.37 percent | not measured | not measured |
-| 2.0 | 13 813 | 8 s | 4.42 percent | not measured | not measured |
-| 4.0 | 10 965 | 5 s | not compared | about 10 min | about 30 min |
+| 2 | 1.4 percent | 3.7 percent | 15.5 percent | 185 | 261 |
+| 1.5 | 0.4 percent | 1.3 percent | 6.5 percent | 262 | 273 |
 
-At `--mesh-scale 4` one geometry and density costs roughly 2.5 core hours for its
-ten computations, so the 380 cells come to of order 950 core hours: about two days
-on one 24 core machine, or half a day spread over four of them.
+The error at scale 2 sits at low density and in the sheets: the median is 4.0
+percent at 5 percent density against 1.0 at 50, and the worst cells are the
+neovius sheet at 5 percent, 15.5, and the octet truss at 5 percent, 10.6. Scale
+1.25 is itself not converged, so these are lower bounds on the true error.
 
-At `--mesh-scale 1` the meshes are eight times larger and a direct solver scales
-worse than linearly, so the same campaign is one to two orders of magnitude more
-expensive. TPMS cells are larger still, 380 000 nodes for a gyroid sheet against
-88 000 for the lattice.
+What each scale costs, for a gyroid sheet at 30 percent:
 
-Two things the table shows that are worth knowing before choosing:
+| scale | nodes | memory, linear step | one monotonic run, one thread |
+| --- | --- | --- | --- |
+| 2 | 54 000 | 3.7 GB | 83 min, 7.8 GB |
+| 1.5 | 112 000 | 7.9 GB | not measured |
+| 1.25 | 183 000 | 14.3 GB | not measured |
+| 1 | 348 000 | 27.2 GB | not measured |
 
-* **Above about scale 2 the knob stops working, and the results turn into
-  noise.** The curvature of the ligament surfaces puts a floor under the element
-  size, so scales 3, 4 and 6 all land near 11 000 nodes. They do not agree with
-  each other though: the effective Young modulus scatters from 5 625 to 6 018 MPa
-  across those three, a spread of 7 percent, because only the element
-  distribution changes and it changes arbitrarily. Scale 6 happens to sit closer
-  to the converged value than scale 3 does, which is luck rather than
-  convergence. Treat anything above 2 as unusable, not merely coarse. Monotonic
-  convergence only sets in from about scale 2 downward, so the useful range is
-  between 1 and 2.
-* **Scale 1 is not converged either.** The effective Young modulus is still
-  drifting monotonically at belem-private's own resolution, so that resolution is
-  itself roughly one to two percent away from a converged value. The effective
-  shear modulus converges much faster, 0.54 percent at scale 2 against 4.42 for
-  the Young modulus, so the Young modulus is what binds.
+The non linear figure was measured with fedoo 1.0.1 on a ten core workstation
+shared with other users; the current environment is about a third faster. A
+cell is six monotonic runs and three cyclic ones, each cyclic one three times as
+long, so about 21 core hours for a TPMS cell at scale 2 and of order 5000 for
+the 280 cells.
 
-For an article comparing geometries against each other, a bias of a percent or
-two that every cell shares matters far less than the resolution being the same
-everywhere. **Choose `--mesh-scale` deliberately, keep it fixed across the whole
-campaign, and report it.** `05_convergence_check.py` measures where to put it.
+Above scale 2 the knob stops working: the curvature of the ligament surfaces
+puts a floor under the element size, scales 3, 4 and 6 all land near the same
+node count on a strut lattice, and their moduli scatter over 7 percent. The
+useful range is between 1 and 2.
 
 ## Bulk material
 

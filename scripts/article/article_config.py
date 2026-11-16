@@ -141,9 +141,12 @@ MMG_TIMEOUT = 1800.0
 TPMS_ROUTE = "grid"
 
 # Mesh scale of the campaign: multiplies the element sizes above, so smaller is
-# finer and 1.0 is belem-private's resolution. Set from the convergence check,
-# see 05_convergence_check.py.
-MESH_SCALE = 1.0
+# finer and 1.0 is belem-private's resolution. 2 is the coarsest scale at which
+# the effective moduli converge monotonically, and the finest at which the non
+# linear runs of a TPMS cell fit ten at a time in the memory of one machine.
+# Against scale 1.25 the effective moduli deviate by 1.4 percent in the median
+# and 3.7 at the 90th percentile; the README has the table.
+MESH_SCALE = 2.0
 
 # --------------------------------------------------------------------------
 # bulk material

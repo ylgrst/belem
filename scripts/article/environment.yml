@@ -1,13 +1,17 @@
-# Environment the article campaign was run with. Every machine taking part in
-# the campaign must be built from this file, so that all cells are meshed and
-# computed by the same versions:
+# Environment of steps 1 to 3 and of the convergence check. Every machine taking
+# part in the campaign must be built from this file, so that all cells are
+# meshed and computed by the same versions:
 #
 #     conda env create -f environment.yml
+#     conda env create -f environment-identification.yml
+#     conda run -n belem-article pip install --no-deps -e ../..
+#     conda run -n belem-ident pip install --no-deps -e ../..
 #     conda activate belem-article
-#     pip install --no-deps -e ../..
 #
 # mmg comes from conda because the pip package of the same name is an unrelated
 # project; microgen calls the mmg3d_O3 binary this one installs.
+#
+# Step 4 has an environment of its own, see environment-identification.yml.
 name: belem-article
 channels:
   - conda-forge
@@ -18,8 +22,8 @@ dependencies:
   - pip
   - pip:
       - microgen==1.3.2
-      - fedoo==1.0.1
-      - simcoon==2.0.1
+      - fedoo==1.1.0
+      - simcoon==2.4.0
       - cadquery==2.5.2
       - cadquery-ocp==7.7.2
       - gmsh==4.15.2

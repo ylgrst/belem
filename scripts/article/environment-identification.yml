@@ -1,0 +1,22 @@
+# Environment of step 4, the identification of the homogenised law.
+#
+# belem.fem.identification drives simcoon's file based solver, which simcoon
+# removed in 2.1, while fedoo 1.1 requires simcoon 2.1 or later. Step 4 only
+# fits a law to the curves steps 2 and 3 wrote and runs no finite element
+# computation, so it keeps simcoon 2.0.1 here and the other steps move on.
+# launch_campaign.sh picks this environment up for step 4 on its own.
+name: belem-ident
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip
+  - pip:
+      - simcoon==2.0.1
+      - numpy==2.4.6
+      - scipy==1.15.3
+      - scikit-learn==1.9.1
+      - pandas==3.1.1
+      - matplotlib==3.11.2
+      - tqdm==4.70.1
+      - pylatex==1.4.2
