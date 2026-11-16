@@ -101,6 +101,15 @@ LATTICE_REMESH_HMAX_RATIO = 0.08 / 4.0
 TPMS_MESH_SIZE_RATIO = 0.06 / 4.0
 TPMS_REMESH_HMAX_RATIO = 0.05 / 4.0
 
+# Distance mmg lets the mesh surface stray from the geometry, its hausd, again as
+# a fraction of the cell size: mmg's default of 0.01 on the 4 mm cell. It is
+# scaled with the mesh scale like the sizes above, and has to be. On a slender
+# strut it is this tolerance, not the element size, that decides how many
+# elements go round the section: with it left fixed, a body centred cubic cell
+# at 5 percent had 11 172 nodes at mesh scale 2 and 11 651 at 1.25, the same
+# mesh three times, and a convergence check that compared noise.
+REMESH_HAUSD_RATIO = 0.01 / 4.0
+
 # Grid resolution microgen uses to sample the implicit TPMS function.
 TPMS_RESOLUTION = 50
 

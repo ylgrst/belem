@@ -293,6 +293,7 @@ def generate_one(job: cfg.Job, root: Path, force: bool, mesh_scale: float = 1.0)
         tempfile.tempdir = str(scratch)
         try:
             route = "cad" if job.geometry.kind == "lattice" else cfg.TPMS_ROUTE
+            remesh_hausd = cfg.REMESH_HAUSD_RATIO * cfg.CELL_SIZE * mesh_scale
             if job.geometry.kind == "lattice":
                 remesh_hmax = cfg.LATTICE_REMESH_HMAX_RATIO * cfg.CELL_SIZE * mesh_scale
                 mesh_size = cfg.LATTICE_MESH_SIZE_RATIO * cfg.CELL_SIZE * mesh_scale
@@ -317,8 +318,8 @@ def generate_one(job: cfg.Job, root: Path, force: bool, mesh_scale: float = 1.0)
                                                f"field is not periodic")
                         continue
                     try:
-                        remeshed = remesh_keeping_periodicity_for_fem(input_mesh=premesh,
-                                                                      hmax=remesh_hmax)
+                        remeshed = remesh_keeping_periodicity_for_fem(
+                            input_mesh=premesh, hmax=remesh_hmax, hausd=remesh_hausd)
                         break
                     except (external.MmgError, OutputMeshNotPeriodicError,
                             subprocess.TimeoutExpired):
@@ -337,8 +338,8 @@ def generate_one(job: cfg.Job, root: Path, force: bool, mesh_scale: float = 1.0)
                               size=mesh_size, order=1, output_file="mesh.vtk")
                 premesh = pv.read("mesh.vtk")
                 parameters["mesh_size"] = mesh_size
-                remeshed = remesh_keeping_periodicity_for_fem(input_mesh=premesh,
-                                                              hmax=remesh_hmax)
+                remeshed = remesh_keeping_periodicity_for_fem(
+                    input_mesh=premesh, hmax=remesh_hmax, hausd=remesh_hausd)
 
             bodies, spans = periodic_connectivity(remeshed)
             if bodies != 1:
@@ -379,6 +380,7 @@ def generate_one(job: cfg.Job, root: Path, force: bool, mesh_scale: float = 1.0)
             "mesh_density": mesh_density,
             "mesh_scale": mesh_scale,
             "remesh_hmax": remesh_hmax,
+            "remesh_hausd": remesh_hausd,
             "n_nodes": int(remeshed.n_points),
             "n_cells": int(remeshed.n_cells),
             "mesh_volume": float(remeshed.volume),
