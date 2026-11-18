@@ -114,9 +114,10 @@ REMESH_HAUSD_RATIO = 0.01 / 4.0
 TPMS_RESOLUTION = 50
 
 # Samplings the grid route goes through, in order, until mmg accepts the cell.
-# Nearly every cell is meshed at the first one; the resolution a cell ended up
-# with is recorded in its mesh_info.json.
-TPMS_RESOLUTIONS: Tuple[int, ...] = (TPMS_RESOLUTION, 60, 70)
+# Nearly every cell is meshed at the first one, but a few only go through at a
+# sampling of 80 or 90, hence the range up to 100. The resolution a cell ended
+# up with is recorded in its mesh_info.json.
+TPMS_RESOLUTIONS: Tuple[int, ...] = tuple(range(TPMS_RESOLUTION, 101, 5))
 
 # Seconds one mmg call may take at mesh scale 1 before the cell is retried at
 # the next sampling; divided by the cube of the mesh scale, as the element
