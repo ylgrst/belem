@@ -44,6 +44,11 @@ SHARD_ARGS=("$@")
 HERE=$(cd "$(dirname "$0")" && pwd)
 PYTHON=${PYTHON:-python}
 
+# microgen calls mmg3d_O3 through PATH. Put the environment's own bin first so
+# that a system mmg (forest has a 5.7.0 in /usr/local/bin) never answers instead.
+PATH=$(dirname "$(command -v "$PYTHON")"):$PATH
+export PATH
+
 # Step 4 needs simcoon 2.0.1, which lives in the belem-ident environment next
 # to the active one, see environment-identification.yml.
 if [ -z "${IDENT_PYTHON:-}" ]; then
