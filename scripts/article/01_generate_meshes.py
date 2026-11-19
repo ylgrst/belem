@@ -36,9 +36,11 @@ import tempfile
 import time
 import traceback
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Optional, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Tuple
 
 if TYPE_CHECKING:
+    import numpy as np
+    import numpy.typing as npt
     import pyvista as pv
     from microgen import Tpms
 
@@ -69,6 +71,10 @@ MESH_DENSITY_RELATIVE_TOLERANCE = 0.25
 # Two nodes on opposite faces are images of each other when their in-plane
 # coordinates agree to this many decimals, in mm.
 PERIODIC_MATCH_DECIMALS = 6
+
+# A body holding less than this fraction of the solid is a sliver of the
+# sampling and is removed, see check_bodies.
+FRAGMENT_FRACTION = 0.01
 
 
 class _SubprocessWithTimeout:
@@ -114,28 +120,12 @@ def _check_density(job: cfg.Job, achieved: float) -> None:
         )
 
 
-def periodic_connectivity(mesh: "pv.UnstructuredGrid") -> Tuple[int, Tuple[bool, bool, bool]]:
-    """Number of connected bodies in a periodic cell, and whether it spans each axis
-
-    Bodies are counted with the opposite faces of the cell identified,
-    because a unit cell is routinely made of several pieces that only join
-    through the periodicity, a strut cut by a face for instance. More than one
-    body after that identification means loose material, which leaves the
-    stiffness matrix singular.
-
-    One body is not enough. The eight corner pieces of a cell are a single body
-    under periodicity even when nothing links that body to its own images in
-    the neighbouring cells, and such a cell carries no load at all. So the cell
-    must also span each axis: with the identification of that one pair of faces
-    left out, some node of the lower face must still be connected to its image
-    on the upper face.
-    """
+def _periodic_graph(mesh: "pv.UnstructuredGrid"
+                    ) -> Tuple["npt.NDArray[np.int64]", List["npt.NDArray[np.int64]"], int]:
+    """Edges joining the nodes of each element, and node pairs facing across each axis"""
     import numpy as np
-    from scipy.sparse import coo_matrix
-    from scipy.sparse.csgraph import connected_components
 
     points = np.asarray(mesh.points)
-    n_points = len(points)
 
     # a star of edges from the first node of each cell connects its nodes
     cell_rows = []
@@ -165,25 +155,142 @@ def periodic_connectivity(mesh: "pv.UnstructuredGrid") -> Tuple[int, Tuple[bool,
                  if tuple(key) in images]
         image_pairs.append(np.asarray(pairs, dtype=np.int64).reshape(-1, 2))
 
-    def labels(identified_axes: Tuple[int, ...]) -> "np.ndarray":
-        edges = np.vstack([cell_edges] + [image_pairs[axis] for axis in identified_axes])
-        graph = coo_matrix((np.ones(len(edges), dtype=np.int8), (edges[:, 0], edges[:, 1])),
-                           shape=(n_points, n_points))
-        return connected_components(graph, directed=False)[1]
+    return cell_edges, image_pairs, len(points)
+
+
+def _node_labels(cell_edges: "npt.NDArray[np.int64]",
+                 image_pairs: List["npt.NDArray[np.int64]"], n_points: int,
+                 identified_axes: Tuple[int, ...]) -> "npt.NDArray[np.int32]":
+    """Connected component of each node, with the given pairs of faces identified"""
+    import numpy as np
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    edges = np.vstack([cell_edges] + [image_pairs[axis] for axis in identified_axes])
+    graph = coo_matrix((np.ones(len(edges), dtype=np.int8), (edges[:, 0], edges[:, 1])),
+                       shape=(n_points, n_points))
+    labels: "npt.NDArray[np.int32]" = connected_components(graph, directed=False)[1]
+    return labels
+
+
+def periodic_connectivity(mesh: "pv.UnstructuredGrid") -> Tuple[int, Tuple[bool, bool, bool]]:
+    """Number of connected bodies in a periodic cell, and whether it spans each axis
+
+    Bodies are counted with the opposite faces of the cell identified,
+    because a unit cell is routinely made of several pieces that only join
+    through the periodicity, a strut cut by a face for instance. More than one
+    body after that identification means loose material, which leaves the
+    stiffness matrix singular.
+
+    One body is not enough. The eight corner pieces of a cell are a single body
+    under periodicity even when nothing links that body to its own images in
+    the neighbouring cells, and such a cell carries no load at all. So the cell
+    must also span each axis: with the identification of that one pair of faces
+    left out, some node of the lower face must still be connected to its image
+    on the upper face.
+    """
+    import numpy as np
+
+    cell_edges, image_pairs, n_points = _periodic_graph(mesh)
 
     # nodes no cell uses would each count as a body of their own
     used = np.zeros(n_points, dtype=bool)
     used[cell_edges.ravel()] = True
-    bodies = int(len(np.unique(labels((0, 1, 2))[used])))
+    labels = _node_labels(cell_edges, image_pairs, n_points, (0, 1, 2))
+    bodies = int(len(np.unique(labels[used])))
 
     spans = []
     for axis in range(3):
-        open_labels = labels(tuple(a for a in range(3) if a != axis))
+        open_labels = _node_labels(cell_edges, image_pairs, n_points,
+                                   tuple(a for a in range(3) if a != axis))
         across = image_pairs[axis]
         spans.append(bool(len(across)) and bool(
             np.any(open_labels[across[:, 0]] == open_labels[across[:, 1]])))
 
     return bodies, (spans[0], spans[1], spans[2])
+
+
+def split_bodies(mesh: "pv.UnstructuredGrid") -> List[Tuple[float, "npt.NDArray[np.int64]"]]:
+    """The bodies of a periodic cell, largest first, as (volume fraction, cell ids)"""
+    import numpy as np
+
+    cell_edges, image_pairs, n_points = _periodic_graph(mesh)
+    node_labels = _node_labels(cell_edges, image_pairs, n_points, (0, 1, 2))
+    first_nodes = np.concatenate([cells[:, 0] for cells in mesh.cells_dict.values()])
+    cell_labels = node_labels[first_nodes]
+    volumes = mesh.compute_cell_sizes(length=False, area=False, volume=True)["Volume"]
+    total = float(np.sum(volumes))
+    bodies = [(float(np.sum(volumes[cell_labels == label])) / total,
+               np.flatnonzero(cell_labels == label)) for label in np.unique(cell_labels)]
+    return sorted(bodies, key=lambda body: -body[0])
+
+
+def check_bodies(job: cfg.Job, mesh: "pv.UnstructuredGrid"
+                 ) -> Tuple["pv.UnstructuredGrid", int, float]:
+    """Keep the load bearing bodies of a cell, or refuse it
+
+    Bodies under FRAGMENT_FRACTION of the solid are slivers the sampling leaves
+    where two walls nearly touch, a few thousandths of a percent of the volume
+    on a schoen_frd sheet at 45 percent. They carry nothing and would leave the
+    stiffness matrix singular, so they are removed.
+
+    Every body left must span all three axes. A cell then made of several of
+    them is a set of interpenetrating networks that never touch, two halves of
+    the lidinoid upper skeletal for instance: each one carries load on its own,
+    and the FEA pins one node of each, see pinned_nodes.
+
+    :return: the mesh without its slivers, the number of bodies kept, and the
+        volume fraction removed
+    """
+    import numpy as np
+
+    bodies = split_bodies(mesh)
+    kept = [cells for fraction, cells in bodies if fraction >= FRAGMENT_FRACTION]
+    removed = float(sum(fraction for fraction, _ in bodies if fraction < FRAGMENT_FRACTION))
+    if len(kept) < len(bodies):
+        mesh = _without_point_data(mesh.extract_cells(np.sort(np.concatenate(kept))))
+        bodies = split_bodies(mesh)
+
+    for _, cells in bodies:
+        part = mesh if len(bodies) == 1 else _without_point_data(mesh.extract_cells(cells))
+        _, spans = periodic_connectivity(part)
+        if not all(spans):
+            missing = ", ".join(name for name, spanned in zip("xyz", spans) if not spanned)
+            what = "the cell" if len(bodies) == 1 else f"one of its {len(bodies)} bodies"
+            raise ConnectivityError(
+                f"{job.label}: {what} is not connected to its neighbours along "
+                f"{missing}, it carries no load in that direction"
+            )
+
+    return mesh, len(bodies), removed
+
+
+def pinned_nodes(mesh: "pv.UnstructuredGrid") -> List[int]:
+    """One node per body, the one nearest the centre of the cell
+
+    Periodicity leaves each body free to translate. Pinning one node of each
+    removes those translations and nothing else: strains and stresses, hence
+    the homogenised response, do not change.
+    """
+    import numpy as np
+
+    points = np.asarray(mesh.points)
+    distance = np.linalg.norm(points - np.asarray(cfg.CENTER), axis=1)
+    nodes = []
+    for _, cells in split_bodies(mesh):
+        body_nodes = np.unique(mesh.extract_cells(cells)["vtkOriginalPointIds"])
+        nodes.append(int(body_nodes[np.argmin(distance[body_nodes])]))
+    return nodes
+
+
+def _without_point_data(mesh: "pv.UnstructuredGrid") -> "pv.UnstructuredGrid":
+    """A mesh extracted from another, without the id arrays VTK attaches to it"""
+    import pyvista as pv
+
+    clean = pv.UnstructuredGrid(mesh.cells, mesh.celltypes, mesh.points)
+    return clean
+
+
 
 
 def _lattice_radius_fit(name: str) -> Callable[[float], float]:
@@ -221,13 +328,28 @@ def _build_lattice(job: cfg.Job) -> Tuple[object, float, dict]:
     return shape, achieved, {"strut_radius": radius}
 
 
+def neovius(x: "npt.NDArray[np.float64]", y: "npt.NDArray[np.float64]",
+            z: "npt.NDArray[np.float64]") -> "npt.NDArray[np.float64]":
+    """Neovius surface, 3 (cos x + cos y + cos z) + 4 cos x cos y cos z = 0
+
+    microgen 1.3.2 drops the parentheses and writes 3 cos x + cos y + cos z,
+    which is no longer cubic: its skeletal parts then reach the faces normal to
+    y and z but not those normal to x. Used in its place until microgen is fixed.
+    """
+    from numpy import cos
+
+    return 3 * (cos(x) + cos(y) + cos(z)) + 4 * cos(x) * cos(y) * cos(z)
+
+
 def _tpms(job: cfg.Job, resolution: int = cfg.TPMS_RESOLUTION) -> "Tpms":
     """The microgen TPMS of a job, with its offset still to be solved"""
     from microgen import Tpms
     from microgen.shape import surface_functions
 
+    function = (neovius if job.geometry.name == "neovius"
+                else getattr(surface_functions, job.geometry.name))
     return Tpms(
-        surface_function=getattr(surface_functions, job.geometry.name),
+        surface_function=function,
         density=job.density,
         cell_size=cfg.CELL_SIZE,
         resolution=resolution,
@@ -341,18 +463,7 @@ def generate_one(job: cfg.Job, root: Path, force: bool, mesh_scale: float = 1.0)
                 remeshed = remesh_keeping_periodicity_for_fem(
                     input_mesh=premesh, hmax=remesh_hmax, hausd=remesh_hausd)
 
-            bodies, spans = periodic_connectivity(remeshed)
-            if bodies != 1:
-                raise ConnectivityError(
-                    f"{job.label}: {bodies} separate bodies once opposite faces are "
-                    f"identified, this is not a connected structure"
-                )
-            if not all(spans):
-                missing = ", ".join(name for name, spanned in zip("xyz", spans) if not spanned)
-                raise ConnectivityError(
-                    f"{job.label}: the cell is not connected to its neighbours along "
-                    f"{missing}, it carries no load in that direction"
-                )
+            remeshed, bodies, fragments_removed = check_bodies(job, remeshed)
             # the mesh is what the FEA sees, so its density is checked as well
             mesh_density = float(remeshed.volume) / cfg.CELL_SIZE ** 3
             if (abs(mesh_density - job.density)
@@ -381,6 +492,9 @@ def generate_one(job: cfg.Job, root: Path, force: bool, mesh_scale: float = 1.0)
             "mesh_scale": mesh_scale,
             "remesh_hmax": remesh_hmax,
             "remesh_hausd": remesh_hausd,
+            "bodies": bodies,
+            "fragments_removed": fragments_removed,
+            "pinned_nodes": pinned_nodes(remeshed),
             "n_nodes": int(remeshed.n_points),
             "n_cells": int(remeshed.n_cells),
             "mesh_volume": float(remeshed.volume),

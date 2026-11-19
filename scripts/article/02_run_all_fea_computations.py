@@ -37,6 +37,7 @@ launch_campaign.sh, which sizes both from the machine it runs on.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 import traceback
@@ -89,6 +90,19 @@ def _mesh_file(task: Task, root: Path) -> Path:
     return mesh
 
 
+def _pinned_nodes(task: Task, root: Path) -> Optional[List[int]]:
+    """One node per body for a cell made of several, None for a single body
+
+    A single body keeps the node fedoo and belem pin by default. Cells meshed
+    before mesh_info.json recorded its bodies are single bodies, the only kind
+    step 1 accepted then.
+    """
+    info = json.loads((task.job.directory(root) / "mesh" / "mesh_info.json").read_text())
+    if info.get("bodies", 1) == 1:
+        return None
+    return [int(node) for node in info["pinned_nodes"]]
+
+
 def run_linear(task: Task, root: Path) -> dict:
     """Effective stiffness tensor of the unit cell
 
@@ -109,6 +123,7 @@ def run_linear(task: Task, root: Path) -> dict:
             mesh_filename=str(_mesh_file(task, root)),
             young_modulus=float(props[0]),
             poisson_ratio=float(props[1]),
+            pinned_nodes=_pinned_nodes(task, root),
         )
     # A cell that does not carry load in some direction, or that holds loose
     # material, shows up here as a stiffness tensor that is not positive
@@ -176,6 +191,7 @@ def run_load_case(task: Task, root: Path, keep_fields: bool = False) -> dict:
             results_dir=str(directory),
             output_file_name=task.load_case,
             load_list=loads,
+            pinned_nodes=_pinned_nodes(task, root),
         )
         solved = time.time()
         reduce_load_case(directory, task.load_case)
