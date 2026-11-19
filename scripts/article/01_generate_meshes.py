@@ -72,6 +72,18 @@ MESH_DENSITY_RELATIVE_TOLERANCE = 0.25
 # coordinates agree to this many decimals, in mm.
 PERIODIC_MATCH_DECIMALS = 6
 
+# Fraction of the range of the field the offset is moved by when the cut is not
+# periodic. At 50 percent the offset of a symmetric surface is exactly zero and
+# the surface then runs through nodes of the sampling grid, which leaves one
+# node on an upper face without its image on the lower one, a gyroid lower
+# skeletal for instance. This moves the density by about a hundred thousandth.
+OFFSET_NUDGE = 1.0e-5
+
+# The larger move tried when mmg fails on the cut, as it does at every sampling
+# on a schwarz_d skeletal at 50 percent with the offset at or near zero. It
+# moves the density by about a thousandth, inside DENSITY_TOLERANCE.
+MESH_OFFSET_NUDGE = 1.0e-3
+
 # A body holding less than this fraction of the solid is a sliver of the
 # sampling and is removed, see check_bodies.
 FRAGMENT_FRACTION = 0.01
@@ -356,20 +368,98 @@ def _tpms(job: cfg.Job, resolution: int = cfg.TPMS_RESOLUTION) -> "Tpms":
     )
 
 
-def _build_tpms_grid(job: cfg.Job,
-                     resolution: int) -> Tuple["pv.UnstructuredGrid", float, dict]:
+def _build_tpms_grid(job: cfg.Job, resolution: int, nudge: float = 0.0
+                     ) -> Tuple["pv.UnstructuredGrid", float, dict]:
     """Cut a TPMS part out of the sampled implicit field, as tetrahedra
 
     microgen solves the surface offset that gives the requested density on this
     same sampling, so the density of the part is the requested one by
     construction. The field is periodic and the sampling grid symmetric, so the
     cut leaves matching nodes on opposite faces.
+
+    :param nudge: moves the solved offset by this fraction of the range of the
+        field before cutting, see OFFSET_NUDGE
     """
+    from microgen import Tpms
+
     tpms = _tpms(job, resolution)
     part = tpms.generate_grid_vtk(type_part=job.geometry.part_type).triangulate()
+    offset = float(tpms.offset)
+    if nudge:
+        low, high = tpms.offset_lim["skeletal"]
+        offset += nudge * float(high - low)
+        part = Tpms(surface_function=tpms.surface_function, offset=offset,
+                    cell_size=cfg.CELL_SIZE, resolution=resolution,
+                    ).generate_grid_vtk(type_part=job.geometry.part_type).triangulate()
     achieved = abs(float(part.volume)) / cfg.CELL_SIZE ** 3
 
-    return part, achieved, {"offset": float(tpms.offset), "resolution": resolution}
+    return part, achieved, {"offset": offset, "resolution": resolution}
+
+
+def _touches_faces(mesh: "pv.UnstructuredGrid") -> bool:
+    """Whether any node of the mesh lies on a face of the cell"""
+    import numpy as np
+
+    points = np.asarray(mesh.points)
+    lower = np.asarray(cfg.CENTER) - 0.5 * cfg.CELL_SIZE
+    upper = np.asarray(cfg.CENTER) + 0.5 * cfg.CELL_SIZE
+    tolerance = 10.0 ** -PERIODIC_MATCH_DECIMALS
+    return bool(np.any(np.abs(points - lower) < tolerance)
+                or np.any(np.abs(points - upper) < tolerance))
+
+
+def _remesh_tpms_grid(job: cfg.Job, hmax: float, hausd: float
+                      ) -> Tuple["pv.UnstructuredGrid", "pv.UnstructuredGrid", float, dict]:
+    """Cut and remesh a TPMS cell, through the samplings and offsets it may need
+
+    Each sampling of TPMS_RESOLUTIONS is tried in turn. At each one the solved
+    offset comes first, then OFFSET_NUDGE when the cut is not periodic, then
+    MESH_OFFSET_NUDGE when mmg fails on it. The density of a nudged cut is
+    checked like any other, and a nudge that moves it out of tolerance is
+    skipped.
+
+    :return: the remeshed cell, the cut it came from, its density and the
+        parameters of the cut
+    """
+    from microgen import external
+    from microgen.remesh import (
+        OutputMeshNotPeriodicError,
+        is_periodic,
+        remesh_keeping_periodicity_for_fem,
+    )
+
+    error: Exception = RuntimeError(f"{job.label}: no sampling tried")
+    for resolution in cfg.TPMS_RESOLUTIONS:
+        premesh, achieved, parameters = _build_tpms_grid(job, resolution)
+        _check_density(job, achieved)
+        if not _touches_faces(premesh):
+            raise ConnectivityError(
+                f"{job.label}: the part touches no face of the cell, it is an "
+                f"island that carries no load")
+        nudges = [0.0] if is_periodic(premesh.points, tol=1e-8) else [OFFSET_NUDGE]
+        nudges.append(MESH_OFFSET_NUDGE)
+        for nudge in nudges:
+            if nudge:
+                premesh, achieved, parameters = _build_tpms_grid(job, resolution, nudge)
+                try:
+                    _check_density(job, achieved)
+                except DensityError as density_error:
+                    error = density_error
+                    continue
+            if not is_periodic(premesh.points, tol=1e-8):
+                error = RuntimeError(f"{job.label}: the cut of the implicit field is "
+                                     f"not periodic")
+                continue
+            try:
+                remeshed = remesh_keeping_periodicity_for_fem(
+                    input_mesh=premesh, hmax=hmax, hausd=hausd)
+            except (external.MmgError, OutputMeshNotPeriodicError,
+                    subprocess.TimeoutExpired) as mesh_error:
+                error = mesh_error
+                continue
+            parameters["offset_nudge"] = nudge
+            return remeshed, premesh, achieved, parameters
+    raise error
 
 
 def _build_tpms(job: cfg.Job) -> Tuple[object, float, dict]:
@@ -426,27 +516,12 @@ def generate_one(job: cfg.Job, root: Path, force: bool, mesh_scale: float = 1.0)
             if route == "grid":
                 # mmg now and then fails on the cut of one particular sampling:
                 # it stops, never returns, or gives back a mesh that lost its
-                # periodicity. The next sampling up usually goes through, so try
-                # those before giving the cell up.
+                # periodicity. A slightly different offset or the next sampling
+                # up usually goes through, so try those before giving up.
                 external.subprocess = _SubprocessWithTimeout(  # type: ignore[attr-defined]
                     cfg.MMG_TIMEOUT / mesh_scale ** 3)
-                for attempt, resolution in enumerate(cfg.TPMS_RESOLUTIONS):
-                    last_attempt = attempt == len(cfg.TPMS_RESOLUTIONS) - 1
-                    premesh, achieved, parameters = _build_tpms_grid(job, resolution)
-                    _check_density(job, achieved)
-                    if not is_periodic(premesh.points, tol=1e-8):
-                        if last_attempt:
-                            raise RuntimeError(f"{job.label}: the cut of the implicit "
-                                               f"field is not periodic")
-                        continue
-                    try:
-                        remeshed = remesh_keeping_periodicity_for_fem(
-                            input_mesh=premesh, hmax=remesh_hmax, hausd=remesh_hausd)
-                        break
-                    except (external.MmgError, OutputMeshNotPeriodicError,
-                            subprocess.TimeoutExpired):
-                        if last_attempt:
-                            raise
+                remeshed, premesh, achieved, parameters = _remesh_tpms_grid(
+                    job, remesh_hmax, remesh_hausd)
             else:
                 if job.geometry.kind == "lattice":
                     shape, achieved, parameters = _build_lattice(job)
