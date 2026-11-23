@@ -389,12 +389,24 @@ def _tpms(job: cfg.Job, resolution: int = cfg.TPMS_RESOLUTION) -> "Tpms":
 
     function = (neovius if job.geometry.name == "neovius"
                 else getattr(surface_functions, job.geometry.name))
-    return Tpms(
+    tpms = Tpms(
         surface_function=function,
         density=job.density,
         cell_size=cfg.CELL_SIZE,
         resolution=resolution,
     )
+    # microgen 1.3.2 brackets the skeletal offset by twice the field extrema,
+    # (2 min, 2 max). The upper skeletal, where the field exceeds offset / 2,
+    # does go from full to empty over it, but the lower skeletal is where the
+    # field stays below -offset / 2 and only empties at -2 min. On a field that
+    # is not symmetric the low densities of the lower skeletal fall outside the
+    # bracket: schoen_frd runs from -7 to 2, and its lower skeletal still holds
+    # 11 percent at the top of the bracket. A bracket symmetric about zero holds
+    # every density of both parts, and is the same one on a symmetric field.
+    low, high = tpms.offset_lim["skeletal"]
+    bound = max(-low, high)
+    tpms.offset_lim["skeletal"] = (-bound, bound)
+    return tpms
 
 
 def _build_tpms_grid(job: cfg.Job, resolution: int, nudge: float = 0.0
