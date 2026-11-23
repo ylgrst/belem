@@ -277,6 +277,35 @@ def check_bodies(job: cfg.Job, mesh: "pv.UnstructuredGrid"
     return mesh, len(bodies), removed
 
 
+def drop_orphan_nodes(mesh: "pv.UnstructuredGrid") -> Tuple["pv.UnstructuredGrid", int]:
+    """Remove the nodes no element uses
+
+    mmg now and then leaves one behind, inside the cell: one node of 49 203 on a
+    lidinoid sheet at 20 percent meshed on curta, and none on the same cell
+    meshed on another machine. Such a node has no stiffness, so its row of the
+    stiffness matrix is empty and the solver refuses the matrix as singular.
+
+    :return: the mesh without its orphan nodes, and how many were removed
+    """
+    import numpy as np
+    import pyvista as pv
+
+    connectivity = np.asarray(mesh.cell_connectivity)
+    used = np.zeros(mesh.n_points, dtype=bool)
+    used[connectivity] = True
+    orphans = int((~used).sum())
+    if not orphans:
+        return mesh, 0
+
+    # extract_cells keeps every point, so renumber by hand
+    new_index = np.cumsum(used) - 1
+    offsets = np.asarray(mesh.offset)
+    sizes = np.diff(offsets)
+    cells = np.insert(new_index[connectivity], offsets[:-1], sizes)
+    clean = pv.UnstructuredGrid(cells, mesh.celltypes, np.asarray(mesh.points)[used])
+    return clean, orphans
+
+
 def pinned_nodes(mesh: "pv.UnstructuredGrid") -> List[int]:
     """One node per body, the one nearest the centre of the cell
 
@@ -538,6 +567,7 @@ def generate_one(job: cfg.Job, root: Path, force: bool, mesh_scale: float = 1.0)
                 remeshed = remesh_keeping_periodicity_for_fem(
                     input_mesh=premesh, hmax=remesh_hmax, hausd=remesh_hausd)
 
+            remeshed, orphan_nodes = drop_orphan_nodes(remeshed)
             remeshed, bodies, fragments_removed = check_bodies(job, remeshed)
             # the mesh is what the FEA sees, so its density is checked as well
             mesh_density = float(remeshed.volume) / cfg.CELL_SIZE ** 3
@@ -569,6 +599,7 @@ def generate_one(job: cfg.Job, root: Path, force: bool, mesh_scale: float = 1.0)
             "remesh_hausd": remesh_hausd,
             "bodies": bodies,
             "fragments_removed": fragments_removed,
+            "orphan_nodes_removed": orphan_nodes,
             "pinned_nodes": pinned_nodes(remeshed),
             "n_nodes": int(remeshed.n_points),
             "n_cells": int(remeshed.n_cells),
