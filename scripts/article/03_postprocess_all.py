@@ -117,7 +117,7 @@ def main() -> None:
                         help="yield criterion to identify")
     args = parser.parse_args()
 
-    jobs = cfg.select_jobs(args.shard, args.shards, args.only, args.densities)
+    jobs = cfg.select_jobs(args.shard, args.shards, args.only, args.densities, campaign=True)
     cfg.report_selection(jobs, args, "postprocessing")
     if args.dry_run:
         return

@@ -247,9 +247,9 @@ def main() -> None:
 
     # Shard by cell, exactly as the mesh step does, so that a machine computes on
     # the meshes it generated itself and two machines need no shared storage.
-    total = len(build_tasks(cfg.select_jobs(only=args.only, densities=args.densities),
+    total = len(build_tasks(cfg.select_jobs(only=args.only, densities=args.densities, campaign=True),
                             args.load_cases, not args.no_linear))
-    jobs = cfg.select_jobs(args.shard, args.shards, args.only, args.densities)
+    jobs = cfg.select_jobs(args.shard, args.shards, args.only, args.densities, campaign=True)
     mine = build_tasks(jobs, args.load_cases, not args.no_linear)
 
     print(f"FEA: {len(mine)} of {total} computations "

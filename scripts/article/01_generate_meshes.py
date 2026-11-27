@@ -638,20 +638,23 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     cfg.add_common_arguments(parser)
-    parser.add_argument("--mesh-scale", type=float, default=cfg.MESH_SCALE, metavar="FACTOR",
-                        help="multiply the gmsh size and the mmg hmax by FACTOR. "
-                             "1.0 reproduces belem-private's resolution. Defaults to "
-                             "article_config.MESH_SCALE, the value the convergence "
-                             "check settled on.")
+    parser.add_argument("--mesh-scale", type=float, default=None, metavar="FACTOR",
+                        help="multiply the gmsh size and the mmg hmax by FACTOR for every "
+                             "cell. 1.0 reproduces belem-private's resolution. By default "
+                             "each cell takes the scale the convergence check chose for "
+                             "it, see article_config.MESH_SCALES_FILE.")
     args = parser.parse_args()
 
-    jobs = cfg.select_jobs(args.shard, args.shards, args.only, args.densities)
+    jobs = cfg.select_jobs(args.shard, args.shards, args.only, args.densities, campaign=True)
     cfg.report_selection(jobs, args, "mesh generation")
     if args.dry_run:
         return
 
     cfg.limit_threads(args.threads)
-    payloads = [(job, args.root, args.force, args.mesh_scale) for job in jobs]
+    payloads = [(job, args.root, args.force,
+                 args.mesh_scale if args.mesh_scale is not None
+                 else cfg.mesh_choice(job).mesh_scale)
+                for job in jobs]
     failed = 0
     done = 0
     report: Optional[Path] = None

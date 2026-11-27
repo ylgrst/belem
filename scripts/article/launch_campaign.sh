@@ -70,15 +70,24 @@ CORES=${CORES:-$(lscpu -p=Core,Socket | grep -v '^#' | sort -u | wc -l)}
 MEMORY_GB=${MEMORY_GB:-$(awk '/MemAvailable/ {printf "%d", $2 / 1048576}' /proc/meminfo)}
 NICE=${NICE:-0}
 
-# Peak memory of one process, in GB, at mesh scale 2. Measured on a gyroid sheet
-# at 30 percent, 54 000 nodes: 3.7 GB to mesh and homogenise, 7.8 GB for a non
-# linear run. The largest cells of the campaign have about 90 000 nodes and need
-# more, hence the margin on the second figure. The worker count is whichever of
-# the cores and the memory runs out first, keeping a tenth of the memory free.
-# If the largest cells still run out of memory they are reported as failed with
-# "process died without a result": run the command again with FEA_WORKERS=2.
-MESH_MEMORY_GB=${MESH_MEMORY_GB:-4}
-FEA_MEMORY_GB=${FEA_MEMORY_GB:-9}
+# Peak memory of one process, in GB. Each cell has its own mesh scale, so its
+# own node count, and a non linear run takes about 3 GB plus 0.17 GB per
+# thousand nodes, see article_config.fea_memory_gb: 12 GB for a TPMS cell at
+# scale 2, over 100 GB for the finest sheets. The FEA processes are sized on
+# the largest cell of this machine's shards, so a machine given a few fine cells
+# runs its coarse ones fewer at a time; split the cells by memory with
+# campaign_cells.py --memory to avoid that. Meshing was not measured at the fine
+# scales and is taken as half a non linear run, and never under 4 GB. The worker
+# count is whichever of the cores and the memory runs out first, keeping a tenth
+# of the memory free. If a cell still runs out of memory it is reported as
+# failed with "process died without a result": run the command again with
+# FEA_WORKERS=1.
+if [ -z "${FEA_MEMORY_GB:-}" ]; then
+    FEA_MEMORY_GB=$("$PYTHON" "$HERE/campaign_cells.py" --fea-memory-gb \
+        --shards "$SHARDS" --shard "${SHARD_ARGS[@]}") \
+        || { echo "could not size the FEA processes, set FEA_MEMORY_GB" >&2; exit 2; }
+fi
+MESH_MEMORY_GB=${MESH_MEMORY_GB:-$(( FEA_MEMORY_GB / 2 > 4 ? FEA_MEMORY_GB / 2 : 4 ))}
 
 # One solver thread per process. A non linear run takes 500 s on one thread and
 # 290 s on twelve, so ten single threaded runs side by side get through about
@@ -112,8 +121,8 @@ COMMON=(--root "$ROOT" --shards "$SHARDS" --shard "${SHARD_ARGS[@]}" "${EXTRA[@]
 echo "campaign root      $ROOT"
 echo "shards             ${SHARD_ARGS[*]} of $SHARDS"
 echo "machine            $CORES physical cores, $MEMORY_GB GB available, niceness $NICE"
-echo "mesh               $MESH_WORKERS processes"
-echo "FEA                $FEA_WORKERS processes x $FEA_THREADS threads"
+echo "mesh               $MESH_WORKERS processes, $MESH_MEMORY_GB GB each"
+echo "FEA                $FEA_WORKERS processes x $FEA_THREADS threads, $FEA_MEMORY_GB GB each"
 echo "postprocessing     $POST_WORKERS processes"
 echo
 

@@ -272,6 +272,69 @@ def write_report(rows: List[dict], root: Path, tolerance: float) -> None:
     print(f"summary written to {summary}")
 
 
+# Order of convergence of the effective moduli with the mesh scale, for the
+# Richardson extrapolation below. Over the sweep the order observed on three
+# successive scales has a median of 1.75 on scales 1.5, 1.25 and 1, and 1.84 on
+# 1.25, 1 and 0.75. A lower order extrapolates further, so 1.6 errs towards
+# overestimating the error.
+CONVERGENCE_ORDER = 1.6
+
+
+def choose_mesh_scales(rows: List[dict], output: Path, tolerance: float) -> None:
+    """Write the mesh scale of every cell, the table article_config reads
+
+    The converged moduli are extrapolated from the two finest scales of the
+    cell, and the error of each scale is its largest deviation from them, over
+    the Young and shear moduli. The cell gets the coarsest scale within
+    tolerance. A cell no scale of which is within tolerance gets its finest
+    one, marked as not converged, with its error. A cell with fewer than two
+    scales cannot be extrapolated and is left out, as are those that never
+    meshed.
+    """
+    by_cell: Dict[Tuple[str, int], Dict[float, dict]] = {}
+    for row in rows:
+        by_cell.setdefault((row["geometry"], row["density_percent"]), {})[row["mesh_scale"]] = row
+
+    choices: List[dict] = []
+    for (geometry, density), scales in by_cell.items():
+        if len(scales) < 2:
+            continue
+        finest, next_finest = sorted(scales)[:2]
+        ratio = (next_finest / finest) ** CONVERGENCE_ORDER - 1.0
+        errors: Dict[float, float] = {}
+        for mesh_scale, row in scales.items():
+            error = 0.0
+            for modulus in ("young", "shear"):
+                fine, coarse = scales[finest][modulus], scales[next_finest][modulus]
+                converged_value = fine + (fine - coarse) / ratio
+                error = max(error, abs(row[modulus] - converged_value) / abs(converged_value))
+            errors[mesh_scale] = error
+        within = [scale for scale, error in errors.items() if error <= tolerance]
+        chosen = max(within) if within else finest
+        choices.append({
+            "geometry": geometry,
+            "density_percent": density,
+            "mesh_scale": chosen,
+            "estimated_error": round(errors[chosen], 5),
+            "converged": "true" if within else "false",
+            "n_nodes": scales[chosen]["n_nodes"],
+            "finest_scale": finest,
+        })
+
+    with Path(output).open("w", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(choices[0]))
+        writer.writeheader()
+        writer.writerows(choices)
+
+    converged = [c for c in choices if c["converged"] == "true"]
+    print(f"\n{len(choices)} cells, {len(converged)} within {100 * tolerance:g} percent:")
+    for scale in sorted({c["mesh_scale"] for c in choices}, reverse=True):
+        print(f"    scale {scale:<5g} {sum(c['mesh_scale'] == scale for c in converged):4d}")
+    print(f"    not converged {len(choices) - len(converged)}, "
+          f"worst estimated error {100 * max(c['estimated_error'] for c in choices):.1f} percent")
+    print(f"mesh scales written to {output}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -298,13 +361,20 @@ def main() -> None:
                              "which need the mesh to still be there.")
     parser.add_argument("--report", action="store_true",
                         help="only rebuild the comparison from results already on disk")
+    parser.add_argument("--choose-scales", type=Path, metavar="CSV", nargs="?",
+                        const=cfg.MESH_SCALES_FILE,
+                        help="with --report, also write the mesh scale of every cell, to "
+                             "article_config.MESH_SCALES_FILE by default, choosing within "
+                             "article_config.MESH_TOLERANCE")
     args = parser.parse_args()
 
     jobs = cfg.select_jobs(args.shard, args.shards, args.only, args.densities)
 
     if args.report:
-        write_report(build_report(jobs, args.root, args.mesh_scales),
-                     args.root, args.tolerance)
+        rows = build_report(jobs, args.root, args.mesh_scales)
+        write_report(rows, args.root, args.tolerance)
+        if args.choose_scales:
+            choose_mesh_scales(rows, args.choose_scales, cfg.MESH_TOLERANCE)
         return
 
     # coarsest first: the cheap scales finish early and expose failures sooner

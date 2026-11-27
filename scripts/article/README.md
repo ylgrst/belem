@@ -11,8 +11,8 @@ in an additively manufactured nickel superalloy.
 | geometries | 38 |
 | densities | 10 (5 to 50 percent in steps of 5) |
 | cells, a geometry at a density | 380 |
-| cells that are structures, see Which cells exist | 280 |
-| non linear FEA runs | 2520 (9 load cases for each of those) |
+| cells that are structures, see Which cells exist | 303 |
+| non linear FEA runs | 2727 (9 load cases for each of those) |
 
 `python article_config.py` prints the campaign, `python materials/inconel718.py`
 prints the material. Both are as built, see Bulk material below.
@@ -35,11 +35,13 @@ task. See Running the campaign below.
 `05_convergence_check.py` sits beside them rather than in the chain. Checking
 convergence on every geometry, density and load case would cost more than the
 campaign it justifies, so it exploits the fact that mesh convergence here is set
-by how well the ligament cross section is resolved, which shows in the linear
-effective stiffness just as sharply as in the plastic response and costs seconds
-per run instead of hours. The default sweep is therefore exhaustive in geometry
-and density but linear only. `--nonlinear-load-case` adds a load case per scale
-for spot checks where the linear result converged slowest.
+by how well the ligament cross section is resolved, which already shows in the
+linear effective stiffness at seconds per run instead of hours. The default
+sweep is therefore exhaustive in geometry and density but linear only, and
+`--report --choose-scales` turns it into the mesh scale of every cell, see Mesh
+resolution. The plastic response converges more slowly than the moduli, so
+`--nonlinear-load-case` adds a load case per scale for spot checks, and the
+tolerance on the moduli is set from one.
 
 Steps 2, 3 and 4 refuse to start on a cell whose inputs are missing, and name what
 to run first.
@@ -51,9 +53,20 @@ the ones that are not rather than hand the solver something meaningless. A cell
 is kept only if
 
 * the density reached is the one asked for, to 0.002,
-* it is a single body once opposite faces of the cell are identified, with no
-  loose island,
-* it is connected to its own images in the neighbouring cells along x, y and z.
+* it touches the faces of the cell, rather than float inside it as an island,
+* once opposite faces are identified, every body it is made of is connected to
+  its own images in the neighbouring cells along x, y and z.
+
+Bodies under 1 percent of the solid are slivers the sampling leaves where two
+walls nearly touch, and are removed first: a few thousandths of a percent of the
+volume on a schoen_frd sheet at 45 percent. A cell may then hold several bodies
+that each span the three axes and never touch, the interpenetrating networks of
+a lidinoid upper skeletal for instance. Each carries load on its own, and the
+FEA blocks one node of each to remove its rigid translation. fedoo's
+homogenisation, which imposes macroscopic stresses, comes out 9 percent low on
+such a cell, so for those cells the stiffness comes from six runs at imposed
+macroscopic strain, which reproduce the sum of the networks computed apart to
+1e-13.
 
 The last two are what the skeletal parts of the TPMS fail at low density. The
 level set that defines a skeletal part shrinks as the density drops and at some
@@ -62,28 +75,38 @@ fraction of cos x + cos y + cos z > 1: below it each cell holds one blob that
 touches nothing. The linear step adds a last guard and refuses an effective
 stiffness tensor that is not positive definite.
 
-At mesh scale 2, 280 of the 380 cells are kept. All 50 strut lattice cells are,
-and 230 of the 330 TPMS cells. Of the 100 others, 83 are loose or unconnected
-skeletal parts, 3 ask for a density the surface cannot reach, and 14 are cells
-mmg could not mesh at any of the three samplings tried, mostly at 5 or 50
-percent. The reason for each is in the convergence failure log, and
-`campaign_cells.py` lists the kept ones.
+303 of the 380 cells are kept: all 50 strut lattice cells, and 253 of the 330
+TPMS cells. The 77 others are all skeletal parts, and all fail for a physical
+reason rather than a meshing one: 8 are islands, 35 hold a body that is
+connected to its images along no axis, and 34 are not connected along one axis
+or more. The honeycomb skeletal parts are prisms along x, connected along x
+only. `campaign_cells.py` lists the kept cells.
 
-| part | densities left out as loose or unconnected, percent |
-| --- | --- |
-| lidinoid upper skeletal | 5 to 45 |
-| honeycomb lower skeletal | 5 to 45 |
-| neovius, both skeletal | 5 to 40 |
-| pmy, both skeletal | 5 to 30 |
-| schoen_frd upper skeletal | 5 to 30 |
-| lidinoid lower skeletal | 5 to 25 |
-| schwarz_p, both skeletal | 5 to 20 |
-| split_p upper skeletal | 10 to 25 |
-| schoen_frd lower skeletal | 15 and 20 |
-| fischer_koch_s, both skeletal, and split_p lower skeletal | 5 and 10 |
-| honeycomb upper skeletal | 30, 40 and 45 |
-| schoen_frd sheet | 45 and 50 |
-| schoen_iwp lower skeletal | 10 |
+| part | densities left out, percent | reason |
+| --- | --- | --- |
+| honeycomb, both skeletal | 5 to 45 | connected along x only |
+| pmy, both skeletal | 5 to 30 | isolated body |
+| schoen_frd upper skeletal | 5 to 30 | isolated body |
+| neovius lower skeletal | 5 to 30 | not connected |
+| neovius upper skeletal | 5 to 30 | island to 25, not connected at 30 |
+| lidinoid lower skeletal | 5 to 25 | isolated body |
+| schwarz_p, both skeletal | 5 to 20 | not connected |
+| schoen_frd lower skeletal | 5 to 20 | isolated body |
+| fischer_koch_s, both skeletal | 5 and 10 | isolated body |
+| schoen_iwp lower skeletal | 5 and 10 | isolated body |
+| split_p lower skeletal | 5 and 10 | isolated body |
+| lidinoid upper skeletal | 5 | not connected |
+| schwarz_d, both skeletal | 5 | island |
+| split_p upper skeletal | 5 | island |
+
+Two errors of microgen 1.3.2 are worked around in `01_generate_meshes.py`
+rather than fixed there. Its neovius function reads 3 cos x + cos y + cos z +
+4 cos x cos y cos z, which is not cubic; the script uses 3 (cos x + cos y +
+cos z) + 4 cos x cos y cos z. And it brackets the offset of a skeletal part by
+twice the extrema of the field, which misses the low densities of the lower
+skeletal on a field that is not symmetric: schoen_frd runs from -7 to 2, and
+its lower skeletal still holds 11 percent at the end of the bracket. The script
+brackets symmetrically about zero.
 
 ## How a TPMS cell is meshed
 
@@ -179,22 +202,54 @@ non linear case in 325 s instead of 520 s and give the same stresses.
 
 ## Mesh resolution
 
-`MESH_SCALE` in `article_config.py` multiplies the element sizes: smaller is
-finer, and 1.0 is belem-private's resolution. The convergence check ran every
-cell at scales 2, 1.5 and 1.25. Deviation of the effective Young and shear
-moduli from the scale 1.25 result, over the 274 cells that have all three:
+The mesh scale multiplies the element sizes: smaller is finer, and 1.0 is
+belem-private's resolution. Each cell has its own, in `mesh_scales.csv`, which
+step 1 reads; `--mesh-scale` overrides it for every cell.
 
-| scale | median | 90th percentile | worst | cells within 2 percent | within 5 percent |
-| --- | --- | --- | --- | --- | --- |
-| 2 | 1.4 percent | 3.7 percent | 15.5 percent | 185 | 261 |
-| 1.5 | 0.4 percent | 1.3 percent | 6.5 percent | 262 | 273 |
+The convergence check swept every cell at scales 2, 1.5, 1.25 and 1, and at
+0.75 the cells that still needed it. For each cell the converged moduli are
+extrapolated from its two finest scales, assuming an order of convergence of
+1.6; the order observed on three successive scales has a median of 1.75 to
+1.84, so 1.6 slightly overestimates the error. The error of a scale is its
+largest deviation from the extrapolated Young and shear moduli, and the cell
+gets the coarsest scale within 2 percent:
 
-The error at scale 2 sits at low density and in the sheets: the median is 4.0
-percent at 5 percent density against 1.0 at 50, and the worst cells are the
-neovius sheet at 5 percent, 15.5, and the octet truss at 5 percent, 10.6. Scale
-1.25 is itself not converged, so these are lower bounds on the true error.
+| | scale 2 | 1.5 | 1.25 | 1 | 0.75 | never within 2 percent |
+| --- | --- | --- | --- | --- | --- | --- |
+| strut lattices | 5 | 6 | 12 | 5 | 11 | 11 |
+| TPMS sheets | 18 | 20 | 16 | 19 | 6 | 31 |
+| TPMS skeletal parts | 75 | 33 | 9 | 10 | 1 | 15 |
+| all | 98 | 59 | 37 | 34 | 18 | 57 |
 
-What each scale costs, for a gyroid sheet at 30 percent:
+The 57 cells never within 2 percent get their finest computed scale, 1 or
+0.75, and are flagged as not converged. They are mostly at 5 to 20 percent
+density, thin sheets and slender struts. Their estimated error has a median of
+2.8 percent, 14 of them are above 5, and the worst are the sheets at 5 percent:
+lidinoid 9.9, schoen_frd 8.7, split_p 8.5. `mesh_scales.csv` carries the
+estimated error of every cell, and the dataset publishes it.
+
+The tolerance is on the linear moduli, and the plastic response converges more
+slowly. A non linear spot check ran tension and shear at scales 2, 1.5 and 1.25
+on six cells whose moduli are 3.5 to 5 percent from converged at scale 2, and
+extrapolated each quantity the same way. Error at scale 2, worst of the two
+load cases:
+
+| cell | moduli | stress at 0.2 percent plastic strain | stress at the end of the load |
+| --- | --- | --- | --- |
+| Kelvin, 30 percent | 3.6 | 3.8 | 7.7 |
+| octet truss, 50 percent | 3.5 | 4.6 | 7.3 |
+| gyroid sheet, 10 percent | 4.1 | 3.2 | 5.8 |
+| schwarz_d sheet, 25 percent | 4.7 | 4.3 | 9.4 |
+| fischer_koch_s lower skeletal, 20 percent | 3.8 | 6.6 | 10.3 |
+| split_p upper skeletal, 30 percent | 4.3 | 9.6 | 14.1 |
+
+The stress at 0.2 percent plastic strain, which the yield surface uses, is off
+by 0.8 to 2.2 times the error of the moduli, and the stress at the end of the
+load by 1.4 to 3.3 times. A coarse mesh overestimates the stress, along the
+whole curve. With 2 percent on the moduli, the first stays within about 4.5
+percent and the second within about 6.5.
+
+What a scale costs. For a gyroid sheet at 30 percent:
 
 | scale | nodes | memory, linear step | one monotonic run, one thread |
 | --- | --- | --- | --- |
@@ -204,15 +259,21 @@ What each scale costs, for a gyroid sheet at 30 percent:
 | 1 | 348 000 | 27.2 GB | not measured |
 
 The non linear figure was measured with fedoo 1.0.1 on a ten core workstation
-shared with other users; the current environment is about a third faster. A
-cell is six monotonic runs and three cyclic ones, each cyclic one three times as
-long, so about 21 core hours for a TPMS cell at scale 2 and of order 5000 for
-the 280 cells.
+shared with other users; the current environment is about a third faster. Over
+the spot check a non linear run took 3 GB plus 0.17 GB per thousand nodes,
+which is how `launch_campaign.sh` sizes its processes. The cells of the
+campaign range from 10 000 nodes to 840 000, the finest sheets at scale 0.75,
+which take up to 146 GB a run. A cell is six monotonic runs and three cyclic
+ones, each cyclic one three times as long. Extrapolating the run times of the
+spot check, the 289 cells whose runs need 80 GB or less take about 16 000 core
+hours on one thread a run, and the 14 others about 600 hours of a 64 core large
+memory node each running a cell at a time; `curta_campaign.sbatch` has both
+commands.
 
 Above scale 2 the knob stops working: the curvature of the ligament surfaces
 puts a floor under the element size, scales 3, 4 and 6 all land near the same
 node count on a strut lattice, and their moduli scatter over 7 percent. The
-useful range is between 1 and 2.
+useful range is between 2 and 0.75.
 
 ## Bulk material
 

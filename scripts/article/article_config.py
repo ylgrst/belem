@@ -150,13 +150,71 @@ MMG_TIMEOUT = 1800.0
 # the default; strut lattices are true CAD and always go through gmsh.
 TPMS_ROUTE = "grid"
 
-# Mesh scale of the campaign: multiplies the element sizes above, so smaller is
-# finer and 1.0 is belem-private's resolution. 2 is the coarsest scale at which
-# the effective moduli converge monotonically, and the finest at which the non
-# linear runs of a TPMS cell fit ten at a time in the memory of one machine.
-# Against scale 1.25 the effective moduli deviate by 1.4 percent in the median
-# and 3.7 at the 90th percentile; the README has the table.
-MESH_SCALE = 2.0
+# Mesh scale of each cell. The scale multiplies the element sizes above, so
+# smaller is finer and 1.0 is belem-private's resolution. 05_convergence_check.py
+# --choose-scales writes the table from the convergence sweep: each cell gets the
+# coarsest scale whose effective moduli lie within MESH_TOLERANCE of the value
+# extrapolated from its two finest scales, and a cell that never gets there
+# gets its finest computed scale, flagged as not converged. Either way the
+# table carries the estimated error, which the dataset publishes. A cell absent
+# from the table is one the sweep excluded: it does not carry load, see the
+# README.
+#
+# The tolerance is on the linear moduli, because the sweep is linear. The non
+# linear spot check puts the error on the stress at 0.2 percent plastic strain
+# at 0.8 to 2.2 times that of the moduli, and on the stress at the end of the
+# load at 1.4 to 3.3 times; the README has the table.
+MESH_SCALES_FILE = Path(__file__).resolve().parent / "mesh_scales.csv"
+MESH_TOLERANCE = 0.02
+
+
+class MeshChoice(NamedTuple):
+    """Mesh scale of one cell, as chosen by the convergence check"""
+
+    mesh_scale: float
+    estimated_error: float
+    converged: bool
+    n_nodes: int
+
+
+_mesh_choices: Optional[Dict[Tuple[str, int], MeshChoice]] = None
+
+
+def mesh_choices() -> Dict[Tuple[str, int], MeshChoice]:
+    """The mesh scale table, keyed by geometry slug and density in percent"""
+    global _mesh_choices
+    if _mesh_choices is None:
+        import csv
+
+        with MESH_SCALES_FILE.open(newline="") as handle:
+            _mesh_choices = {
+                (row["geometry"], int(row["density_percent"])): MeshChoice(
+                    float(row["mesh_scale"]), float(row["estimated_error"]),
+                    row["converged"] == "true", int(row["n_nodes"]))
+                for row in csv.DictReader(handle)
+            }
+    return _mesh_choices
+
+
+def fea_memory_gb(n_nodes: int) -> float:
+    """Peak memory of one non linear run of a cell, in GB
+
+    Fitted on the non linear spot check, which ran tension and shear on six
+    cells at three scales, each run on its own: 10 GB at 50 000 nodes, 15 GB at
+    78 000, 20 GB at 124 000 and 31 GB at 180 000.
+    """
+    return 3.0 + 0.17 * n_nodes / 1000.0
+
+
+def mesh_choice(job: "Job") -> MeshChoice:
+    """Mesh scale of a cell of the campaign"""
+    try:
+        return mesh_choices()[(job.geometry.slug, job.density_percent)]
+    except KeyError:
+        raise ValueError(
+            f"{job.label} is not in {MESH_SCALES_FILE.name}: the convergence check "
+            "excluded it, or pass --mesh-scale"
+        ) from None
 
 # --------------------------------------------------------------------------
 # bulk material
@@ -334,6 +392,7 @@ def select_jobs(
     shards: int = 1,
     only: Sequence[str] = (),
     densities: Sequence[int] = (),
+    campaign: bool = False,
 ) -> List[Job]:
     """Return this worker's slice of the campaign
 
@@ -342,6 +401,9 @@ def select_jobs(
     :param shards: total number of workers splitting the campaign
     :param only: keep jobs whose geometry slug contains any of these substrings
     :param densities: keep only these densities, in percent
+    :param campaign: drop the cells the convergence check excluded, those absent
+        from the mesh scale table. Done after the split, so a position keeps
+        naming the same cell, the one --shards 380 --shard POSITION selects.
     """
     if shards < 1:
         raise ValueError("shards must be at least 1")
@@ -357,7 +419,12 @@ def select_jobs(
     # round robin rather than contiguous blocks: cost grows with density, so
     # striding keeps the cheap and expensive jobs evenly spread over the workers
     mine = set(shard)
-    return [job for position, job in enumerate(jobs) if position % shards in mine]
+    selected = [job for position, job in enumerate(jobs) if position % shards in mine]
+    if campaign:
+        table = mesh_choices()
+        selected = [job for job in selected
+                    if (job.geometry.slug, job.density_percent) in table]
+    return selected
 
 
 # --------------------------------------------------------------------------
