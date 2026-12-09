@@ -107,10 +107,13 @@ MESH_WORKERS=${MESH_WORKERS:-$(workers_for "$MESH_MEMORY_GB" 1)}
 FEA_WORKERS=${FEA_WORKERS:-$(workers_for "$FEA_MEMORY_GB" "$FEA_THREADS")}
 POST_WORKERS=${POST_WORKERS:-$(workers_for "$FEA_MEMORY_GB" 1)}
 
-# Seconds. A mesh that works takes about a minute, and the step already retries
-# a stuck mmg on its own. The slowest non linear run measured is a cyclic case
-# on a TPMS cell, about four hours; two days means something is wrong.
-MESH_TIMEOUT=${MESH_TIMEOUT:-1800}
+# Seconds. A mesh at scale 2 takes about a minute, but the finest cells, at
+# scale 0.75 and up to 840 000 nodes, go through several samplings of mmg and
+# a lidinoid sheet at 30 percent was still meshing after 30 minutes; the step
+# already retries a stuck mmg on its own. The slowest non linear run at scale 2
+# is a cyclic case on a TPMS cell, about four hours; two days means something
+# is wrong there, and the finest cells get more, see curta_campaign.sbatch.
+MESH_TIMEOUT=${MESH_TIMEOUT:-14400}
 FEA_TIMEOUT=${FEA_TIMEOUT:-172800}
 
 # Extra arguments passed to every step, to try the chain on a few cells first:
