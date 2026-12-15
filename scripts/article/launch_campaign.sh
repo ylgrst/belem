@@ -103,8 +103,27 @@ workers_for() {  # memory per process in GB, threads per process
     }'
 }
 
+# Disk, in GB. Until it is reduced, a run keeps every field at every saved
+# increment in an archive on ROOT: about 0.42 GB per thousand nodes for a
+# cyclic run, see article_config.fea_disk_gb, so 36 GB for a TPMS cell at scale
+# 2. The three cyclic runs of a cell tend to run side by side, and the system
+# disks of two workstations filled up and killed the campaign, so the FEA
+# processes are also capped by the free disk, keeping a fifth of it free.
+mkdir -p "$ROOT"
+DISK_GB=${DISK_GB:-$(df -Pk "$ROOT" | awk 'NR == 2 {printf "%d", $4 / 1048576}')}
+if [ -z "${FEA_DISK_GB:-}" ]; then
+    FEA_DISK_GB=$("$PYTHON" "$HERE/campaign_cells.py" --fea-disk-gb \
+        --shards "$SHARDS" --shard "${SHARD_ARGS[@]}") \
+        || { echo "could not size the FEA processes, set FEA_DISK_GB" >&2; exit 2; }
+fi
+
 MESH_WORKERS=${MESH_WORKERS:-$(workers_for "$MESH_MEMORY_GB" 1)}
-FEA_WORKERS=${FEA_WORKERS:-$(workers_for "$FEA_MEMORY_GB" "$FEA_THREADS")}
+if [ -z "${FEA_WORKERS:-}" ]; then
+    FEA_WORKERS=$(workers_for "$FEA_MEMORY_GB" "$FEA_THREADS")
+    BY_DISK=$(awk -v disk="$DISK_GB" -v each="$FEA_DISK_GB" 'BEGIN {
+        n = each > 0 ? int(0.8 * disk / each) : 1000; print n < 1 ? 1 : n }')
+    [ "$BY_DISK" -lt "$FEA_WORKERS" ] && FEA_WORKERS=$BY_DISK
+fi
 POST_WORKERS=${POST_WORKERS:-$(workers_for "$FEA_MEMORY_GB" 1)}
 
 # Seconds. A mesh at scale 2 takes about a minute, but the finest cells, at
@@ -123,9 +142,9 @@ COMMON=(--root "$ROOT" --shards "$SHARDS" --shard "${SHARD_ARGS[@]}" "${EXTRA[@]
 
 echo "campaign root      $ROOT"
 echo "shards             ${SHARD_ARGS[*]} of $SHARDS"
-echo "machine            $CORES physical cores, $MEMORY_GB GB available, niceness $NICE"
+echo "machine            $CORES physical cores, $MEMORY_GB GB available, $DISK_GB GB of disk free, niceness $NICE"
 echo "mesh               $MESH_WORKERS processes, $MESH_MEMORY_GB GB each"
-echo "FEA                $FEA_WORKERS processes x $FEA_THREADS threads, $FEA_MEMORY_GB GB each"
+echo "FEA                $FEA_WORKERS processes x $FEA_THREADS threads, $FEA_MEMORY_GB GB and up to $FEA_DISK_GB GB of disk each"
 echo "postprocessing     $POST_WORKERS processes"
 echo
 

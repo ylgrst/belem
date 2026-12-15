@@ -22,8 +22,9 @@ splits them at a bound, in GB per run:
 cluster and workstations, and --table prints the cells by name instead, with
 their scale, node count, memory and estimated error.
 
---fea-memory-gb prints the memory of the largest run among the cells of some
-shards, which is how launch_campaign.sh sizes its process count:
+--fea-memory-gb and --fea-disk-gb print the memory, and the disk of the field
+archive, of the largest run among the cells of some shards, which is how
+launch_campaign.sh sizes its process count:
 
     python campaign_cells.py --fea-memory-gb --shards 3 --shard 0 1
 """
@@ -71,16 +72,20 @@ def main() -> None:
     parser.add_argument("--fea-memory-gb", action="store_true",
                         help="print the memory in GB of the largest run among the cells "
                              "of --shard out of --shards, rounded up")
+    parser.add_argument("--fea-disk-gb", action="store_true",
+                        help="print the disk in GB of the largest field archive among "
+                             "the cells of --shard out of --shards, rounded up")
     parser.add_argument("--shards", type=int, default=1)
     parser.add_argument("--shard", type=int, nargs="+", default=[0])
     args = parser.parse_args()
 
     jobs = list(cfg.iter_jobs())
 
-    if args.fea_memory_gb:
+    if args.fea_memory_gb or args.fea_disk_gb:
         mine = cfg.select_jobs(args.shard, args.shards, campaign=True)
         largest = max((cfg.mesh_choice(job).n_nodes for job in mine), default=0)
-        print(int(-(-cfg.fea_memory_gb(largest) // 1)))
+        size = cfg.fea_memory_gb(largest) if args.fea_memory_gb else cfg.fea_disk_gb(largest)
+        print(int(-(-size // 1)))
         return
 
     positions = campaign_positions()

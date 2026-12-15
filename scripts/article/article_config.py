@@ -206,6 +206,17 @@ def fea_memory_gb(n_nodes: int) -> float:
     return 3.0 + 0.17 * n_nodes / 1000.0
 
 
+def fea_disk_gb(n_nodes: int) -> float:
+    """Disk taken by the field archive of one cyclic run of a cell, in GB
+
+    A run keeps every field at every Gauss point for each saved increment until
+    it is reduced, 100 increments per load step. On a gyroid sheet at 50 percent,
+    86 000 nodes, an increment takes about 120 MB, so a cyclic run, three load
+    steps, reaches about 36 GB, and a monotonic one a third of that.
+    """
+    return 0.42 * n_nodes / 1000.0
+
+
 def mesh_choice(job: "Job") -> MeshChoice:
     """Mesh scale of a cell of the campaign"""
     try:
